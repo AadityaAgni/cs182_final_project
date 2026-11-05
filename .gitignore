@@ -1,0 +1,3 @@
+.agents*
+.venv*
+*__pycache__*
