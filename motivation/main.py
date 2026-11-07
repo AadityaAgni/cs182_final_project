@@ -8,7 +8,7 @@ app = modal.App("182_final_project")
 image = (
     modal.Image.debian_slim()
     .uv_pip_install("torch", "torchvision", "numpy", "tqdm", "wandb")
-    .add_local_python_source("models")
+    .add_local_python_source("models", "monitor")
 )
 volume = modal.Volume.from_name("182-checkpoints", create_if_missing=True)
 
@@ -27,6 +27,7 @@ def train(num_layers : list[int], epochs: int = 10, batch_size: int = 128, lr: f
     from torchvision import datasets, transforms
     import tqdm
     import wandb
+    from monitor import log_jacobians
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
@@ -56,13 +57,20 @@ def train(num_layers : list[int], epochs: int = 10, batch_size: int = 128, lr: f
                     loss = loss_fn(logits, y)
 
                     optimizer.zero_grad()
-                    loss.backward()
+                    measure = len(model.activations) > 1
+                    loss.backward(retain_graph=measure)
+                    step_log = {"train/loss_step": loss.item()}
+                    if measure:
+                        path = f"{CKPT_DIR}/{run.id}/jacobians/step_{run.step:06d}.npz"
+                        log_jacobians(model.activations, path)
+                        step_log["jacobians/path"] = path
+                    model.activations.clear()
                     optimizer.step()
 
                     total_loss += loss.item() * x.size(0)
                     correct += (logits.argmax(1) == y).sum().item()
                     n += x.size(0)
-                    run.log({"train/loss_step": loss.item()})
+                    run.log(step_log)
 
                 test_acc = evaluate(model, test_loader, device)
                 run.log({"epoch": epoch + 1, "train/loss": total_loss / n,
