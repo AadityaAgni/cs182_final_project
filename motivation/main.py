@@ -4,7 +4,6 @@ GPU = "T4"
 app = modal.App("182_final_project")
 image = modal.Image.debian_slim().uv_pip_install("torch", "torchvision", "numpy", "tqdm")
 
-
 @app.function(image=image, gpu=GPU, timeout=60 * 30)
 def train(epochs: int = 10, batch_size: int = 128, lr: float = 1e-3, hidden: int = 512):
     import torch

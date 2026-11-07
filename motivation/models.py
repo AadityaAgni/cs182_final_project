@@ -7,7 +7,6 @@ DATASET_CONFIGS = {
 
 class MLP(nn.Module):
      def __init__(self, num_layers: int, dataset: str, init: str = "kaiming", width: int | None = None):
-        
         super().__init__()
         if dataset not in DATASET_CONFIGS:
             raise ValueError(f"Unknown dataset {dataset!r}; choose from {list(DATASET_CONFIGS)}")
@@ -43,7 +42,7 @@ class MLP(nn.Module):
         self.activations = []
         for layer in self.hidden:
             a = layer(x)  # pre-activation a^(l)
-            if self.track_activations and a.requires_grad:
+            if a.requires_grad:
                 a.retain_grad()
                 self.activations.append(a)
             x = self.act(a)
