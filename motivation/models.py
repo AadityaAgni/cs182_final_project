@@ -6,7 +6,7 @@ DATASET_CONFIGS = {
 }
 
 class MLP(nn.Module):
-     def __init__(self, num_layers: int, dataset: str, init: str = "kaiming", width: int | None = None):
+    def __init__(self, num_layers: int, dataset: str, init: str = "kaiming", width: int | None = None):
         super().__init__()
         if dataset not in DATASET_CONFIGS:
             raise ValueError(f"Unknown dataset {dataset!r}; choose from {list(DATASET_CONFIGS)}")

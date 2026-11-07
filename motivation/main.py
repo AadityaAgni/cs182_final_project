@@ -1,65 +1,90 @@
 import modal
+from models import MLP
 GPU = "T4"
+CKPT_DIR = "/checkpoints"
+CKPT_EVERY = 10
 
 app = modal.App("182_final_project")
-image = modal.Image.debian_slim().uv_pip_install("torch", "torchvision", "numpy", "tqdm")
+image = (
+    modal.Image.debian_slim()
+    .uv_pip_install("torch", "torchvision", "numpy", "tqdm", "wandb")
+    .add_local_python_source("models")
+)
+volume = modal.Volume.from_name("182-checkpoints", create_if_missing=True)
 
-@app.function(image=image, gpu=GPU, timeout=60 * 30)
-def train(epochs: int = 10, batch_size: int = 128, lr: float = 1e-3, hidden: int = 512):
+@app.function(
+    image=image,
+    gpu=GPU,
+    timeout=60 * 30,
+    secrets=[modal.Secret.from_name("wandb-secret")],
+    volumes={CKPT_DIR: volume},
+)
+def train(num_layers : list[int], epochs: int = 10, batch_size: int = 128, lr: float = 1e-3, hidden: int = 512):
+    import os
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader
     from torchvision import datasets, transforms
     import tqdm
+    import wandb
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
-
-    # CIFAR10 per-channel mean/std
-    transform = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)),
-    ])
-    train_ds = datasets.CIFAR10("/data", train=True, download=True, transform=transform)
-    test_ds = datasets.CIFAR10("/data", train=False, download=True, transform=transform)
+    train_ds = datasets.CIFAR10("/data", train=True, download=True, transform=transforms.ToTensor())
+    test_ds = datasets.CIFAR10("/data", train=False, download=True, transform=transforms.ToTensor())
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
     test_loader = DataLoader(test_ds, batch_size=512, shuffle=False, num_workers=4, pin_memory=True)
 
-    model = nn.Sequential(
-        nn.Flatten(),
-        nn.Linear(3 * 32 * 32, hidden),
-        nn.ReLU(),
-        nn.Linear(hidden, hidden),
-        nn.ReLU(),
-        nn.Linear(hidden, 10),
-    ).to(device)
+    group = wandb.util.generate_id()
+    results = {}
+    for L in num_layers:
+        config = dict(num_layers=L, epochs=epochs, batch_size=batch_size, lr=lr, hidden=hidden,
+                      optimizer="SGD", dataset="CIFAR10")
+        model = MLP(num_layers=L,
+                    dataset='CIFAR10',
+                    width=hidden).to(device)
+        optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+        loss_fn = nn.CrossEntropyLoss()
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    loss_fn = nn.CrossEntropyLoss()
+        with wandb.init(project="182_final_project", name=f"mlp_L{L}", group=group, config=config) as run:
+            for epoch in range(epochs):
+                model.train()
+                total_loss, correct, n = 0.0, 0, 0
+                for x, y in tqdm.tqdm(train_loader):
+                    x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+                    logits = model(x)
+                    loss = loss_fn(logits, y)
 
-    for epoch in range(epochs):
-        model.train()
-        total_loss, correct, n = 0.0, 0, 0
-        for x, y in tqdm.tqdm(train_loader):
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            logits = model(x)
-            loss = loss_fn(logits, y)
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.step()
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+                    total_loss += loss.item() * x.size(0)
+                    correct += (logits.argmax(1) == y).sum().item()
+                    n += x.size(0)
+                    run.log({"train/loss_step": loss.item()})
 
-            total_loss += loss.item() * x.size(0)
-            correct += (logits.argmax(1) == y).sum().item()
-            n += x.size(0)
+                test_acc = evaluate(model, test_loader, device)
+                run.log({"epoch": epoch + 1, "train/loss": total_loss / n,
+                         "train/acc": correct / n, "test/acc": test_acc})
+                print(
+                    f"epoch {epoch + 1}/{epochs} | train loss {total_loss / n:.4f} "
+                    f"| train acc {correct / n:.4f} | test acc {test_acc:.4f}"
+                )
 
-        test_acc = evaluate(model, test_loader, device)
-        print(
-            f"epoch {epoch + 1}/{epochs} | train loss {total_loss / n:.4f} "
-            f"| train acc {correct / n:.4f} | test acc {test_acc:.4f}"
-        )
+                if (epoch + 1) % CKPT_EVERY == 0 or epoch + 1 == epochs:
+                    path = f"{CKPT_DIR}/{run.id}/epoch_{epoch + 1}.pt"
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    torch.save({"epoch": epoch + 1, "num_layers": L, "config": config,
+                                "model": model.state_dict(), "optimizer": optimizer.state_dict()}, path)
+                    volume.commit()
+                    artifact = wandb.Artifact(f"mlp_L{L}", type="model", metadata=config)
+                    artifact.add_file(path)
+                    run.log_artifact(artifact, aliases=[f"epoch_{epoch + 1}"])
 
-    return test_acc
+        results[L] = test_acc
+
+    return results
 
 
 def evaluate(model, loader, device):
@@ -76,6 +101,8 @@ def evaluate(model, loader, device):
 
 
 @app.local_entrypoint()
-def main(epochs: int = 10):
-    acc = train.remote(epochs=epochs)
-    print(f"Final test accuracy: {acc:.4f}")
+def main(num_layers: str = "1,2,4", epochs: int = 10):
+    layers = [int(L) for L in num_layers.split(",")]
+    results = train.remote(num_layers=layers, epochs=epochs)
+    for L, acc in results.items():
+        print(f"L={L}: final test accuracy {acc:.4f}")
