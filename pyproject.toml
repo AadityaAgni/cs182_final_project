@@ -1,0 +1,12 @@
+[project]
+name = "182-final-project"
+version = "0.1.0"
+description = "MLP on CIFAR-10, trained on Modal"
+requires-python = ">=3.10"
+dependencies = [
+    "modal",
+    "torch",
+    "torchvision",
+    "numpy",
+    "tqdm",
+]
