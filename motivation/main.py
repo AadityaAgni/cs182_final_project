@@ -11,16 +11,18 @@ image = (
     .add_local_python_source("models", "monitor")
 )
 volume = modal.Volume.from_name("182-checkpoints", create_if_missing=True)
+data_volume = modal.Volume.from_name("cs182-cifar10")
 
 @app.function(
     image=image,
     gpu=GPU,
-    timeout=60 * 30,
+    timeout=24 * 60 * 60,
     secrets=[modal.Secret.from_name("wandb-secret")],
-    volumes={CKPT_DIR: volume},
+    volumes={CKPT_DIR: volume, "/data": data_volume},
 )
 def train(num_layers : list[int], epochs: int = 10, batch_size: int = 128, lr: float = 1e-3, hidden: int = 512):
     import os
+    import uuid
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader
@@ -36,11 +38,12 @@ def train(num_layers : list[int], epochs: int = 10, batch_size: int = 128, lr: f
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
     test_loader = DataLoader(test_ds, batch_size=512, shuffle=False, num_workers=4, pin_memory=True)
 
-    group = wandb.util.generate_id()
+    group = uuid.uuid4().hex
     results = {}
     for L in num_layers:
         config = dict(num_layers=L, epochs=epochs, batch_size=batch_size, lr=lr, hidden=hidden,
-                      optimizer="SGD", dataset="CIFAR10")
+                      optimizer="SGD", dataset="CIFAR10",
+                      jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=1)
         model = MLP(num_layers=L,
                     dataset='CIFAR10',
                     width=hidden).to(device)

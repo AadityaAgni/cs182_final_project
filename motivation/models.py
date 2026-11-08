@@ -43,7 +43,6 @@ class MLP(nn.Module):
         for layer in self.hidden:
             a = layer(x)  # pre-activation a^(l)
             if a.requires_grad:
-                a.retain_grad()
                 self.activations.append(a)
             x = self.act(a)
         return self.readout(x)
