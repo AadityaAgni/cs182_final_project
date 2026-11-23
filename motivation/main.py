@@ -1,8 +1,9 @@
 import modal
-from models import MLP
+from models import MLP, OrthogonalizedMLP
 GPU = "T4"
 CKPT_DIR = "/checkpoints"
 CKPT_EVERY = 10
+MODES = ("none", "forward", "backward")  # "none" = plain MLP baseline
 
 app = modal.App("182_final_project")
 image = (
@@ -20,7 +21,8 @@ data_volume = modal.Volume.from_name("cs182-cifar10")
     secrets=[modal.Secret.from_name("wandb-secret")],
     volumes={CKPT_DIR: volume, "/data": data_volume},
 )
-def train(L: int, group: str, epochs: int = 10, batch_size: int = 128, lr: float = 1e-3, hidden: int = 512):
+def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128, lr: float = 1e-3,
+          hidden: int = 512, jacobian_every: int = 50):
     import os
     import torch
     import torch.nn as nn
@@ -30,6 +32,9 @@ def train(L: int, group: str, epochs: int = 10, batch_size: int = 128, lr: float
     import wandb
     from monitor import log_jacobians
 
+    if mode not in MODES:
+        raise ValueError(f"Unknown mode {mode!r}; choose from {MODES}")
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
     train_ds = datasets.CIFAR10("/data", train=True, download=True, transform=transforms.ToTensor())
@@ -37,16 +42,24 @@ def train(L: int, group: str, epochs: int = 10, batch_size: int = 128, lr: float
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
     test_loader = DataLoader(test_ds, batch_size=512, shuffle=False, num_workers=4, pin_memory=True)
 
-    config = dict(num_layers=L, epochs=epochs, batch_size=batch_size, lr=lr, hidden=hidden,
-                  optimizer="SGD", dataset="CIFAR10",
-                  jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=1)
-    model = MLP(num_layers=L,
-                dataset='CIFAR10',
-                width=hidden).to(device)
+    # Orthogonalize every hidden->hidden Jacobian; skip the input projection (hidden[0]) and the
+    # readout, matching where a residual baseline would (not) have skip connections.
+    ortho_layers = list(range(1, L)) if mode != "none" else []
+    name = f"mlp_L{L}_{mode}"
+    config = dict(num_layers=L, mode=mode, ortho_layers=ortho_layers, epochs=epochs,
+                  batch_size=batch_size, lr=lr, hidden=hidden, optimizer="SGD", dataset="CIFAR10",
+                  jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=jacobian_every)
+    if mode == "none":
+        model = MLP(num_layers=L, dataset="CIFAR10", width=hidden)
+    else:
+        model = OrthogonalizedMLP(num_layers=L, dataset="CIFAR10", ortho_layers=ortho_layers,
+                                  mode=mode, width=hidden)
+    model = model.to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=lr)
     loss_fn = nn.CrossEntropyLoss()
 
-    with wandb.init(project="182_final_project", name=f"mlp_L{L}", group=group, config=config) as run:
+    step = 0
+    with wandb.init(project="182_final_project", name=name, group=group, config=config) as run:
         for epoch in range(epochs):
             model.train()
             total_loss, correct, n = 0.0, 0, 0
@@ -56,11 +69,15 @@ def train(L: int, group: str, epochs: int = 10, batch_size: int = 128, lr: float
                 loss = loss_fn(logits, y)
 
                 optimizer.zero_grad()
-                measure = len(model.activations) > 1
+                for h in model.activations:
+                    h.retain_grad()  # so we can log ||dL/dh^l|| after backward
+                measure = len(model.activations) > 1 and step % jacobian_every == 0
                 loss.backward(retain_graph=measure)
                 step_log = {"train/loss_step": loss.item()}
+                grad_norms = torch.stack([h.grad.norm() for h in model.activations]).tolist()
+                step_log.update({f"grad_norm/h{l}": g for l, g in enumerate(grad_norms)})
                 if measure:
-                    path = f"{CKPT_DIR}/{run.id}/jacobians/step_{run.step:06d}.npz"
+                    path = f"{CKPT_DIR}/{run.id}/jacobians/step_{step:06d}.npz"
                     log_jacobians(model.activations, path)
                     step_log["jacobians/path"] = path
                 model.activations.clear()
@@ -70,22 +87,23 @@ def train(L: int, group: str, epochs: int = 10, batch_size: int = 128, lr: float
                 correct += (logits.argmax(1) == y).sum().item()
                 n += x.size(0)
                 run.log(step_log)
+                step += 1
 
             test_acc = evaluate(model, test_loader, device)
             run.log({"epoch": epoch + 1, "train/loss": total_loss / n,
                      "train/acc": correct / n, "test/acc": test_acc})
             print(
-                f"epoch {epoch + 1}/{epochs} | train loss {total_loss / n:.4f} "
+                f"[{name}] epoch {epoch + 1}/{epochs} | train loss {total_loss / n:.4f} "
                 f"| train acc {correct / n:.4f} | test acc {test_acc:.4f}"
             )
 
             if (epoch + 1) % CKPT_EVERY == 0 or epoch + 1 == epochs:
                 path = f"{CKPT_DIR}/{run.id}/epoch_{epoch + 1}.pt"
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                torch.save({"epoch": epoch + 1, "num_layers": L, "config": config,
+                torch.save({"epoch": epoch + 1, "num_layers": L, "mode": mode, "config": config,
                             "model": model.state_dict(), "optimizer": optimizer.state_dict()}, path)
                 volume.commit()
-                artifact = wandb.Artifact(f"mlp_L{L}", type="model", metadata=config)
+                artifact = wandb.Artifact(name, type="model", metadata=config)
                 artifact.add_file(path)
                 run.log_artifact(artifact, aliases=[f"epoch_{epoch + 1}"])
 
@@ -106,15 +124,22 @@ def evaluate(model, loader, device):
 
 
 @app.local_entrypoint()
-def main(num_layers: str = "1,2,4", epochs: int = 10):
+def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward", epochs: int = 10,
+         jacobian_every: int = 50):
     import uuid
 
     layers = [int(L) for L in num_layers.split(",")]
-    group = uuid.uuid4().hex  # shared wandb group so all depths in this sweep show up together
-    # .map runs one container per depth, all in parallel.
-    results = train.map(layers, kwargs={"group": group, "epochs": epochs}, return_exceptions=True)
-    for L, acc in zip(layers, results):
+    mode_list = [m.strip() for m in modes.split(",")]
+    bad = [m for m in mode_list if m not in MODES]
+    if bad:
+        raise ValueError(f"Unknown modes {bad}; choose from {MODES}")
+    runs = [(L, m) for m in mode_list for L in layers]
+    group = uuid.uuid4().hex  # shared wandb group so the whole sweep shows up together
+    # .starmap runs one container per (depth, mode), all in parallel.
+    results = train.starmap(runs, kwargs={"group": group, "epochs": epochs, "jacobian_every": jacobian_every},
+                            return_exceptions=True)
+    for (L, m), acc in zip(runs, results):
         if isinstance(acc, Exception):
-            print(f"L={L}: FAILED -> {acc!r}")
+            print(f"L={L} mode={m}: FAILED -> {acc!r}")
         else:
-            print(f"L={L}: final test accuracy {acc:.4f}")
+            print(f"L={L} mode={m}: final test accuracy {acc:.4f}")
