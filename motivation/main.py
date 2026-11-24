@@ -1,6 +1,6 @@
 import modal
 from models import MLP, OrthogonalizedMLP
-GPU = "T4"
+GPU = "H100"
 CKPT_DIR = "/checkpoints"
 CKPT_EVERY = 10
 MODES = ("none", "forward", "backward")  # "none" = plain MLP baseline
@@ -12,7 +12,7 @@ image = (
     .add_local_python_source("models", "monitor")
 )
 volume = modal.Volume.from_name("182-checkpoints", create_if_missing=True)
-data_volume = modal.Volume.from_name("cs182-cifar10")
+data_volume = modal.Volume.from_name("cs182-cifar10", create_if_missing=True)
 
 @app.function(
     image=image,
@@ -45,7 +45,7 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
     # Orthogonalize every hidden->hidden Jacobian; skip the input projection (hidden[0]) and the
     # readout, matching where a residual baseline would (not) have skip connections.
     ortho_layers = list(range(1, L)) if mode != "none" else []
-    name = f"mlp_L{L}_{mode}"
+    name = f"mlp_L{L}_{mode}" + (f"_lr{lr:g}" if lr != 1e-3 else "")
     config = dict(num_layers=L, mode=mode, ortho_layers=ortho_layers, epochs=epochs,
                   batch_size=batch_size, lr=lr, hidden=hidden, optimizer="SGD", dataset="CIFAR10",
                   jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=jacobian_every)
@@ -125,7 +125,7 @@ def evaluate(model, loader, device):
 
 @app.local_entrypoint()
 def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward", epochs: int = 10,
-         jacobian_every: int = 50):
+         jacobian_every: int = 50, lrs: str = "1e-3"):
     import uuid
 
     layers = [int(L) for L in num_layers.split(",")]
@@ -133,13 +133,13 @@ def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward
     bad = [m for m in mode_list if m not in MODES]
     if bad:
         raise ValueError(f"Unknown modes {bad}; choose from {MODES}")
-    runs = [(L, m) for m in mode_list for L in layers]
+    lr_list = [float(lr) for lr in lrs.split(",")]
+    runs = [(L, m, lr) for m in mode_list for L in layers for lr in lr_list]
     group = uuid.uuid4().hex  # shared wandb group so the whole sweep shows up together
-    # .starmap runs one container per (depth, mode), all in parallel.
-    results = train.starmap(runs, kwargs={"group": group, "epochs": epochs, "jacobian_every": jacobian_every},
-                            return_exceptions=True)
-    for (L, m), acc in zip(runs, results):
-        if isinstance(acc, Exception):
-            print(f"L={L} mode={m}: FAILED -> {acc!r}")
-        else:
-            print(f"L={L} mode={m}: final test accuracy {acc:.4f}")
+    # One container per (depth, mode, lr), all in parallel.
+    handles = [train.spawn(L, m, group, epochs=epochs, lr=lr, jacobian_every=jacobian_every) for L, m, lr in runs]
+    for (L, m, lr), h in zip(runs, handles):
+        try:
+            print(f"L={L} mode={m} lr={lr:g}: final test accuracy {h.get():.4f}")
+        except Exception as e:
+            print(f"L={L} mode={m} lr={lr:g}: FAILED -> {e!r}")

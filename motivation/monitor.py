@@ -29,14 +29,18 @@ def get_interlayer_singular_values(activations):
     }
 
 
-def save_singular_values(singular_values, path):
+def save_singular_values(singular_values, grad_norms, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as file:
-        np.savez_compressed(file, **singular_values)
+        np.savez_compressed(file, **singular_values, **grad_norms)
     return path
 
 
 def log_jacobians(activations, path):
     """Save the first example's singular values in a compressed ZIP archive."""
-    return save_singular_values(get_interlayer_singular_values(activations), path)
+    grad = {}
+    for i, activation in enumerate(activations):
+        grad[f"grad_norms_{i}_{i+1}"] = np.array(activation.grad.norm().detach().cpu())
+    
+    return save_singular_values(get_interlayer_singular_values(activations), grad, path)

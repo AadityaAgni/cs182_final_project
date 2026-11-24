@@ -55,12 +55,39 @@ def polar(M: torch.Tensor, rtol: float = 1e-6) -> torch.Tensor:
     return (U * keep.unsqueeze(-2)) @ Vh
 
 
+NS_QUINTIC = (3.4445, -4.7750, 2.0315)  # Muon's quintic Newton–Schulz coefficients
+NS_DTYPE = torch.float32  # quintic-step dtype; Muon uses bfloat16 (faster, ~1e-2 error), float32 is ~exact
+
+
+def polar_newton_schulz(M: torch.Tensor, quintic_steps: int = 10, cubic_steps: int = 5) -> torch.Tensor:
+    """Approximate polar factor U_r V_r^T of M [..., m, n] with matmuls only (much faster than batched SVD).
+
+    Quintic steps (in NS_DTYPE) push every non-negligible singular value into ~[0.7, 1.2]; cubic steps (fp32)
+    refine them to 1. Exactly-zero singular values stay 0, and ones below ~1e-5·‖M‖_F stay < 1.
+    """
+    if M.shape[-2] > M.shape[-1]:  # iterate on the wide orientation (smaller Gram matrix)
+        return polar_newton_schulz(M.mT, quintic_steps, cubic_steps).mT
+    dtype = M.dtype
+    X = M.float()
+    X = X / (X.flatten(-2).norm(dim=-1)[..., None, None] + 1e-7)  # all σ <= 1
+    a, b, c = NS_QUINTIC
+    X = X.to(NS_DTYPE)
+    for _ in range(quintic_steps):
+        A = X @ X.mT
+        X = a * X + (b * A + c * A @ A) @ X
+    X = X.float()
+    for _ in range(cubic_steps):
+        X = 1.5 * X - 0.5 * (X @ X.mT) @ X
+    return X.to(dtype)
+
+
 class _OrthoJacobianLayer(torch.autograd.Function):
     """Forward: h_out = relu(W h + b), exact.
-    Backward: dL/dh = Q^T dL/dh_out, where Q = U V^T from the SVD of the per-sample interlayer
-    Jacobian J = D W (D = diag(relu'(W h + b))). Every singular value is set to 1, zeros included,
-    so Q is orthogonal (semi-orthogonal if non-square). Null-space completion is whatever basis the
-    SVD picks. Gradients for W and b stay the true ones."""
+    Backward: dL/dh = Q^T dL/dh_out, where Q ≈ U_r V_r^T is the polar factor of the per-sample
+    interlayer Jacobian J = D W (D = diag(relu'(W h + b))), computed by Newton–Schulz
+    (polar_newton_schulz). Every nonzero singular value is set to 1; exactly-zero ones (dead ReLU
+    rows) stay 0; grad_x is then rescaled to ‖grad_out‖ per sample so the norm is preserved.
+    Gradients for W and b stay the true ones."""
     generate_vmap_rule = True  # monitor.get_jacobian uses is_grads_batched=True (vmap)
 
     @staticmethod
@@ -79,8 +106,11 @@ class _OrthoJacobianLayer(torch.autograd.Function):
         grad_a = grad_out * mask
         grad_x = grad_w = grad_b = None
         if ctx.needs_input_grad[0]:
-            U, _, Vh = torch.linalg.svd(mask.unsqueeze(-1) * weight, full_matrices=False)  # J = D W, [B, out, in]
-            grad_x = (grad_out.unsqueeze(-2) @ (U @ Vh)).squeeze(-2)
+            Q = polar_newton_schulz(mask.unsqueeze(-1) * weight)  # polar factor of J = D W, [B, out, in]
+            grad_x = (grad_out.unsqueeze(-2) @ Q).squeeze(-2)
+            # Q zeroes the dead-ReLU directions (~half), which would shrink ‖g‖ by ~√2 per layer;
+            # restore ‖grad_x‖ = ‖grad_out‖ per sample, as the full orthogonal U V^T would.
+            grad_x = grad_x * (grad_out.norm(dim=-1, keepdim=True) / (grad_x.norm(dim=-1, keepdim=True) + 1e-12))
         if ctx.needs_input_grad[1]:
             grad_w = grad_a.transpose(-2, -1) @ x
         if ctx.needs_input_grad[2]:
@@ -106,7 +136,10 @@ class OrthogonalizedMLP(MLP):
         if i not in self.ortho_layers:
             return self.act(layer(x))
         if self.mode == "forward":
-            return self.act(F.linear(x, polar(layer.weight, self.rtol), layer.bias))
+            # √2 = ReLU gain (as in Kaiming init): ReLU zeroes ~half the units, so an isometric W alone
+            # would shrink activations and gradients by ~√2 per layer.
+            W = polar(layer.weight, self.rtol) * nn.init.calculate_gain("relu")
+            return self.act(F.linear(x, W, layer.bias))
         return _OrthoJacobianLayer.apply(x, layer.weight, layer.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
