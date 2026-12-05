@@ -56,7 +56,7 @@ def polar(M: torch.Tensor, rtol: float = 1e-6) -> torch.Tensor:
 
 
 NS_QUINTIC = (3.4445, -4.7750, 2.0315)  # Muon's quintic Newton–Schulz coefficients
-NS_DTYPE = torch.float32  # quintic-step dtype; Muon uses bfloat16 (faster, ~1e-2 error), float32 is ~exact
+NS_DTYPE = torch.bfloat16  # quintic-step dtype, as in Muon (fast, ~1e-2 error); float32 is ~exact but ~2x slower
 
 
 def polar_newton_schulz(M: torch.Tensor, quintic_steps: int = 10, cubic_steps: int = 5) -> torch.Tensor:

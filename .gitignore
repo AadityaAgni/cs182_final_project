@@ -5,3 +5,13 @@
 .data*
 .claude*
 .vscode*
+/checkpoints/
+/checkpoints_v2/
+/visualize/cache/
+/visualize/figures/
+/visualize/figures_v2/
+/rnn/data/
+/rnn/runs/
+visualize*
+viz*
+*.log

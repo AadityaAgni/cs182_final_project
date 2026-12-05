@@ -1,6 +1,8 @@
 """Baseline vs forward vs backward orthogonalization: the jacobian_stuff.ipynb plots, one row per mode.
 
-Each <ckpt_dir>/<run_id>/jacobians/step_XXXXXX.npz (written by motivation/monitor.py) holds
+Each mode/depth is the run at its best learning rate from the LR sweep (viz/data/best_runs.json;
+per-epoch metrics for every lr in viz/data/sweep_metrics.json).
+Each <data_dir>/<mode>_L<depth>/jacobians/step_XXXXXX.npz (written by motivation/monitor.py) holds
     layer_i_to_{i+1}   512 singular values of d h^(i+1) / d h^(i) for the first example of the batch
     grad_norms_{i}_{i+1}  ‖∂loss/∂h^(i)‖ over the whole batch (the gradient actually used in training)
 NOTE: the Jacobian is measured with autograd, so for mode=backward it is the *modified* backward map, not
@@ -9,9 +11,9 @@ on the basis vectors autograd probes with it is a no-op, since Q's active rows a
 For forward it is the true Jacobian of the orthogonalized-weight network.
 
     uv run python viz/compare_modes.py                       # figures -> viz/figures/
-    uv run python viz/compare_modes.py --ckpt-dir checkpoints_v2 --out viz/figures
 """
 import argparse
+import json
 import re
 import warnings
 from pathlib import Path
@@ -25,31 +27,16 @@ import numpy as np
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-# W&B run ids of the 10-epoch CIFAR-10 sweeps (jacobian_every=50).
+DATA = Path(__file__).resolve().parent / "data"
 #   forward      W -> √2·polar(W)  (ReLU gain, as in Kaiming init)
 #   backward     Newton–Schulz polar Q of J = D W, then grad rescaled to ‖grad_out‖ per sample
-#   *_old        first versions: forward without √2, backward without the rescale. Both lose ~√2 per layer
-#                because ReLU zeroes ~half the directions.
-RUNS = {
-    "none": {2: "9mcwigco", 4: "gsmdj039", 8: "dundqgev", 16: "luekpzsr", 32: "1fkxj3t7", 64: "sryfz7ey"},
-    "forward": {2: "2ce4wttb", 4: "j0irdcad", 8: "dnzkk27o", 16: "ivjen8xg", 32: "z3ib4h91", 64: "bltns9oj"},
-    "backward": {2: "7hb66wor", 4: "r6uaxzho", 8: "4hokneni", 16: "g3vv7gae", 32: "vmbaos6g", 64: "jt41yfmo"},
-    "forward_old": {2: "qfmqisag", 4: "cyvkxqjc", 8: "26egp46d", 16: "2f779mf1", 32: "b1tx2n11", 64: "poja8yz4"},
-    "backward_old": {2: "p0kvv2s8", 4: "qyyt5a2l", 8: "zmgd7nzr", 16: "sqwv4eld", 32: "d893d0vj", 64: "ccz3bgk8"},
-}
-TEST_ACC = {
-    "none": {2: .3835, 4: .3989, 8: .4159, 16: .3953, 32: .3774, 64: .3774},
-    "forward": {2: .3887, 4: .4048, 8: .4459, 16: .4421, 32: .4348, 64: .4051},
-    "backward": {2: .3753, 4: .3770, 8: .3595, 16: .3593, 32: .3008, 64: .2484},
-    "forward_old": {2: .3711, 4: .3529, 8: .2897, 16: .2173, 32: .1068, 64: .1000},
-    "backward_old": {2: .3742, 4: .3731, 8: .3496, 16: .2873, 32: .2048, 64: .1579},
-}
+BEST = json.load(open(DATA / "best_runs.json"))          # mode -> depth -> {lr, wandb_run, dir}
+_METRICS = json.load(open(DATA / "sweep_metrics.json"))["metrics"]
+TEST_ACC = {m: {int(L): _METRICS[m][L][f"{b['lr']:g}"][-1]["test_acc"] for L, b in BEST[m].items()} for m in BEST}
 GRID_MODES = ["none", "forward", "backward"]  # one row each in the notebook-style grids
-MODE_LABEL = {"none": "baseline", "forward": "forward orth. (√2)", "backward": "backward orth. (NS + rescale)",
-              "forward_old": "forward orth., old (no √2)", "backward_old": "backward orth., old (no rescale)"}
-MODE_COLOR = {"none": "#52514e", "forward": "#d6402a", "backward": "#2a78d6",
-              "forward_old": "#eea395", "backward_old": "#95bdeb"}
-MODE_LS = {"none": "-", "forward": "--", "backward": "-", "forward_old": ":", "backward_old": ":"}
+MODE_LABEL = {"none": "baseline", "forward": "forward orth. (√2)", "backward": "backward orth. (NS + rescale)"}
+MODE_COLOR = {"none": "#52514e", "forward": "#d6402a", "backward": "#2a78d6"}
+MODE_LS = {"none": "-", "forward": "--", "backward": "-"}
 ZERO_TOL = 1e-5  # σ < ZERO_TOL·σ_max counts as zero (dead ReLU directions; float noise in SVD of Q)
 STEPS_PER_EPOCH = 391
 
@@ -314,12 +301,15 @@ def fig_spectra(runs, modes, depths, out):
 def fig_accuracy(modes, depths, out):
     fig, ax = plt.subplots(figsize=(6, 3.8), layout="constrained")
     for m in modes:
-        ax.plot(depths, [TEST_ACC[m][L] for L in depths], marker="o", lw=2, color=MODE_COLOR[m], label=MODE_LABEL[m],
-                ls=MODE_LS[m])
+        ys = [TEST_ACC[m][L] for L in depths]
+        ax.plot(depths, ys, marker="o", lw=2, color=MODE_COLOR[m], label=MODE_LABEL[m], ls=MODE_LS[m])
+        for L, y in zip(depths, ys):
+            ax.annotate(f"{BEST[m][str(L)]['lr']:g}", (L, y), textcoords="offset points", xytext=(5, -3),
+                        fontsize=7, color="#52514e")
     ax.axhline(0.1, color="#52514e", lw=0.8, ls="--")
     ax.set_xscale("log", base=2)
     ax.set_xticks(depths, [str(L) for L in depths])
-    ax.set(xlabel="layers", ylabel="CIFAR-10 test accuracy (10 epochs)", title="Final test accuracy vs depth")
+    ax.set(xlabel="layers", ylabel="CIFAR-10 test accuracy (10 epochs)", title="Final test accuracy vs depth, each at its best lr (labels: lr)")
     ax.grid(alpha=0.3)
     ax.legend(frameon=False)
     save(fig, out, "compare_test_acc")
@@ -328,12 +318,13 @@ def fig_accuracy(modes, depths, out):
 def main():
     root = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ckpt-dir", type=Path, default=root.parent / "checkpoints_v2")
+    p.add_argument("--data-dir", type=Path, default=DATA)
     p.add_argument("--out", type=Path, default=root / "figures")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    all_modes, modes, depths = list(RUNS), GRID_MODES, sorted(RUNS["none"])
-    runs = {(m, L): load_run(a.ckpt_dir / RUNS[m][L]) for m in all_modes for L in depths}
+    all_modes = modes = GRID_MODES
+    depths = sorted(int(L) for L in BEST["none"])
+    runs = {(m, L): load_run(a.data_dir / BEST[m][str(L)]["dir"]) for m in modes for L in depths}
     for (m, L), r in runs.items():
         assert r["S"].shape[1] == L - 1, (m, L, r["S"].shape)
 

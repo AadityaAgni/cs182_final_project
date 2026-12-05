@@ -1,6 +1,6 @@
 import modal
 from models import MLP, OrthogonalizedMLP
-GPU = "H100"
+GPU = ["L4", "A10G", "L40S"]  # cheapest first; Modal falls back down the list when one is scarce
 CKPT_DIR = "/checkpoints"
 CKPT_EVERY = 10
 MODES = ("none", "forward", "backward")  # "none" = plain MLP baseline
