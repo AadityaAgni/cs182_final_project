@@ -150,3 +150,86 @@ class OrthogonalizedMLP(MLP):
             if x.requires_grad:
                 self.activations.append(x)
         return self.readout(x)
+
+
+def normalize_residuals(num_layers: int, residuals: object) -> list[tuple[int, int]]:
+    if type(num_layers) is not int or num_layers < 1:
+        raise ValueError("num_layers must be a positive integer")
+    if not isinstance(residuals, (list, tuple)):
+        raise ValueError("residuals must be a list of [source, destination] pairs")
+
+    edges = set()
+    for edge in residuals:
+        if (not isinstance(edge, (list, tuple)) or len(edge) != 2
+                or any(type(index) is not int for index in edge)):
+            raise ValueError(f"Invalid residual {edge!r}: expected two integer indices")
+        source, destination = edge
+        if not 0 <= source < destination < num_layers:
+            raise ValueError(f"Invalid residual {edge!r}: require 0 <= source < destination < {num_layers}")
+        if (source, destination) in edges:
+            raise ValueError(f"Duplicate residual {edge!r}")
+        edges.add((source, destination))
+    return sorted(edges)
+
+
+class ResidualMLP(nn.Module):
+    """MLP with optional skips from a hidden output to a later pre-activation."""
+
+    def __init__(self, num_layers: int, dataset: str, init: str = "kaiming", width: int | None = None,
+                 *, residuals: list[list[int] | tuple[int, int]] | None = None,
+                 scale_residual_init: bool = False):
+        super().__init__()
+        if dataset not in DATASET_CONFIGS:
+            raise ValueError(f"Unknown dataset {dataset!r}; choose from {list(DATASET_CONFIGS)}")
+        edges = normalize_residuals(num_layers, () if residuals is None else residuals)
+        self.residual_sources = {source for source, _ in edges}
+        self.residuals_by_destination: dict[int, list[int]] = {}
+        for source, destination in edges:
+            self.residuals_by_destination.setdefault(destination, []).append(source)
+        self.scale_residual_init = scale_residual_init
+
+        cfg = DATASET_CONFIGS[dataset]
+        self.dataset = dataset
+        self.num_layers = num_layers
+        self.width = width if width is not None else cfg["width"]  # optional override
+        self.activations: list[torch.Tensor] = []
+
+        dims = [cfg["in_dim"]] + [self.width] * num_layers
+        self.hidden = nn.ModuleList(nn.Linear(d_in, d_out) for d_in, d_out in zip(dims[:-1], dims[1:]))
+        self.readout = nn.Linear(self.width, cfg["num_classes"])
+        self.act = nn.ReLU()
+        self._init_weights(init)
+
+    def _init_weights(self, init: str):
+        if init not in {"default", "kaiming", "orthogonal"}:
+            raise ValueError(f"Unknown init {init!r}")
+        if init != "default":
+            for layer in [*self.hidden, self.readout]:
+                if init == "kaiming":
+                    nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")
+                else:
+                    nn.init.orthogonal_(layer.weight, gain=nn.init.calculate_gain("relu"))
+                nn.init.zeros_(layer.bias)
+
+        if self.scale_residual_init:
+            scale = self.num_layers ** -0.5
+            with torch.no_grad():
+                for destination in self.residuals_by_destination:
+                    layer = self.hidden[destination]
+                    layer.weight.mul_(scale)
+                    layer.bias.mul_(scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.flatten(1)
+        self.activations = []
+        residual_outputs: dict[int, torch.Tensor] = {}
+        for index, layer in enumerate(self.hidden):
+            a = layer(x)
+            for source in self.residuals_by_destination.get(index) or ():
+                a = a + residual_outputs[source]
+            if a.requires_grad:
+                self.activations.append(a)
+            x = self.act(a)
+            if index in self.residual_sources:
+                residual_outputs[index] = x
+        return self.readout(x)
