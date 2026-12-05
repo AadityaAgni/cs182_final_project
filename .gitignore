@@ -15,3 +15,9 @@
 visualize*
 viz*
 *.log
+
+# RNN datasets and experiment outputs
+/rnn/dataset/*
+!/rnn/dataset/.gitkeep
+/rnn/experiments/*
+!/rnn/experiments/.gitkeep

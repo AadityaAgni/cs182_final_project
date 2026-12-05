@@ -1,259 +1,229 @@
-"""Train a tanh-RNN language model on TinyShakespeare (character-level by default, or GPT-2 BPE).
+"""Train both RNN variants over a sweep of BPTT sequence lengths.
 
-Local:
-    uv run python -m rnn.train --max-steps 200 --device cuda:1
-Every TrainConfig field is a --flag. `train(cfg)` is also what the Modal wrapper calls.
+    uv run modal run rnn/train.py --seq-lengths 64,128,256 --modes none,forward
 """
-import argparse
-import dataclasses
+import csv
 import json
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from uuid import uuid4
 
+import modal
 import numpy as np
 import torch
-import torch.nn.functional as F
+from torch.nn import functional as F
 
-from rnn import diagnostics
-from rnn.data import CopyTask, TokenData
-from rnn.model import RNNLM
-from rnn.orth import OrthConfig
+from rnn.data import TokenData, prepare
+from rnn.models import RNN, OrthRNN
+from rnn.utils import monitor
+
+
+DATA_DIR = "/root/rnn/dataset"
+EXPERIMENTS_DIR = "/root/rnn/experiments"
+app = modal.App("182_rnn")
+image = modal.Image.debian_slim().uv_pip_install("torch", "numpy", "wandb").add_local_python_source("rnn")
+data_volume = modal.Volume.from_name("cs182-tinyshakespeare", create_if_missing=True)
+runs_volume = modal.Volume.from_name("182-rnn-runs", create_if_missing=True)
+
+
+@app.function(image=image, volumes={DATA_DIR: data_volume}, timeout=600)
+def prepare_data():
+    prepare(DATA_DIR)
+    data_volume.commit()
 
 
 @dataclass
 class TrainConfig:
-    # data
-    task: str = "shakespeare"  # shakespeare | copy (copy-memory; seq_len is set to copy_delay + 2*copy_k)
-    tokenizer: str = "char"  # char | gpt2
-    copy_delay: int = 100
-    copy_k: int = 10
-    # model
+    mode: str = "none"
+    seq_len: int = 128
     d_embed: int = 128
     d_hidden: int = 512
     n_layers: int = 1
-    dropout: float = 0.1
-    init: str = "default"  # default | orthogonal
-    # backward-only orthogonalization of ∂h_t/∂h_{t-1} (see rnn/orth.py)
-    orth_mode: str = "none"  # none | ns | svd | eigh | rescale
-    orth_spec: str = "polar"  # eigh mode spectral map: polar | ramp | power
-    orth_tau: float = 0.1  # ramp: f(σ) = min(σ/τ, 1)
-    orth_p: float = 0.5  # power: f(σ) = σ^p
-    orth_max_gain: float = float("inf")  # rescale: per-step gain cap
-    orth_every: int = 1  # orthogonalize timesteps with t % orth_every == 0
-    orth_start_step: int = 0  # training step at which orthogonalization switches on
-    orth_end_step: int = 0  # training step at which it switches back to plain BPTT (0 = never)
-    orth_agg: str = "sum"  # sum | mean | rms: how the T-s gradient paths reaching h_s are combined
-    orth_dtype: str = "float32"  # float32 | float16 | bfloat16
-    ns_quintic_steps: int = 8
-    ns_cubic_steps: int = 5
-    # optimization
-    optimizer: str = "adamw"  # adamw | sgd
-    lr: float = 2e-3
-    min_lr_frac: float = 0.1  # cosine decay to lr * min_lr_frac
-    warmup_steps: int = 100
-    weight_decay: float = 0.1
-    grad_clip: float = 1.0  # 0 disables
-    batch_size: int = 64
-    seq_len: int = 256  # BPTT length
-    max_steps: int = 5000
-    # logging / io
+    batch_size: int = 256  # effective batch per optimizer update
+    microbatch_size: int = 128
+    max_steps: int = 3000
+    lr: float = 0.002
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    log_interval: int = 10
+    monitor: bool = True
     eval_interval: int = 250
-    eval_batches: int = 20
-    diag_interval: int = 50  # 0 disables BPTT diagnostics
-    ckpt_interval: int = 0  # 0 = only save at the end
-    seed: int = 0
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    data_dir: str = "rnn/data"
-    out_dir: str = "rnn/runs"
-    run_name: str = ""  # default: derived from config + timestamp
+    eval_batches: int = 10  # each has batch_size sequences, also microbatched
+    seed: int = 42
+    device: str = "cuda"
+    data_dir: str = DATA_DIR
+    out_dir: str = EXPERIMENTS_DIR
+    run_name: str = ""
     wandb: bool = False
     wandb_project: str = "182_final_project"
     wandb_group: str = ""
-    sample_tokens: int = 200  # sample text generated at the end; 0 disables
-    extra: dict = field(default_factory=dict)  # free-form tags recorded with the config
+
+    def validate(self):
+        for name in ("seq_len", "d_embed", "d_hidden", "n_layers", "batch_size",
+                     "microbatch_size", "max_steps", "log_interval", "eval_interval", "eval_batches"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be positive")
+        if self.mode not in ("none", "forward"):
+            raise ValueError("mode must be 'none' or 'forward'")
+        if not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("lr must be finite and positive")
+        if not math.isfinite(self.weight_decay) or self.weight_decay < 0:
+            raise ValueError("weight_decay must be finite and nonnegative")
+        if not math.isfinite(self.grad_clip) or self.grad_clip < 0:
+            raise ValueError("grad_clip must be finite and nonnegative")
 
 
-POS_BUCKETS = [(0, 8), (8, 32), (32, 128), (128, 256), (256, 1024)]
+def backward_batch(model, x, y, microbatch_size: int, monitor_path=None) -> float:
+    """Accumulate the full batch mean gradient; release each BPTT graph immediately.
 
-
-def grad_cosine(model, x, y, rng_state) -> dict[str, float]:
-    """Cosine between the current (modified-backward) .grads and the true BPTT gradient on the same batch."""
-    mod = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
-    saved = [layer.orth for layer in model.layers]
-    for layer in model.layers:
-        layer.orth = OrthConfig()
-    torch.cuda.set_rng_state(rng_state, x.device) if x.is_cuda else torch.set_rng_state(rng_state)
-    model.zero_grad(set_to_none=True)
-    F.cross_entropy(model(x)[0].flatten(0, 1), y.flatten()).backward()
-    for layer, o in zip(model.layers, saved):
-        layer.orth = o
-    out, dots, n1, n2 = {}, 0.0, 0.0, 0.0
-    for n, p in model.named_parameters():
-        a, b = mod[n].flatten(), p.grad.flatten()
-        dots, n1, n2 = dots + (a @ b).item(), n1 + (a @ a).item(), n2 + (b @ b).item()
-        if "hh" in n or "ih.weight" in n:
-            out[f"cos/{n}"] = F.cosine_similarity(a, b, dim=0).item()
-        p.grad = mod[n]
-    out["cos/all"] = dots / (n1 * n2) ** 0.5
-    out["cos/norm_ratio"] = (n1 / n2) ** 0.5
-    return out
-
-
-def lr_at(step: int, cfg: TrainConfig) -> float:
-    if step < cfg.warmup_steps:
-        return cfg.lr * (step + 1) / cfg.warmup_steps
-    progress = (step - cfg.warmup_steps) / max(1, cfg.max_steps - cfg.warmup_steps)
-    return cfg.lr * (cfg.min_lr_frac + (1 - cfg.min_lr_frac) * 0.5 * (1 + math.cos(math.pi * progress)))
-
-
-def make_optimizer(model, cfg: TrainConfig):
-    decay = [p for n, p in model.named_parameters() if p.dim() >= 2 and "embed" not in n]
-    no_decay = [p for n, p in model.named_parameters() if not (p.dim() >= 2 and "embed" not in n)]
-    groups = [{"params": decay, "weight_decay": cfg.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
-    if cfg.optimizer == "adamw":
-        return torch.optim.AdamW(groups, lr=cfg.lr, betas=(0.9, 0.99))
-    if cfg.optimizer == "sgd":
-        return torch.optim.SGD(groups, lr=cfg.lr, momentum=0.9)
-    raise ValueError(f"unknown optimizer {cfg.optimizer!r}")
+    Project once, use detached leaf copies in each microbatch, then apply the
+    chain rule through the projections once with their accumulated gradients.
+    This is the same gradient as a single full-batch backward, up to rounding.
+    The caller zeros gradients and performs the optimizer step.
+    """
+    weights = model.effective_weights()
+    cached = ({name: w.detach().requires_grad_() for name, w in weights.items()}
+              if model.orthogonalized else weights)
+    measurements = {}
+    device = model.embed.weight.device
+    total_loss = torch.zeros((), device=device, dtype=model.embed.weight.dtype)
+    for start in range(0, len(x), microbatch_size):
+        xb = x[start:start + microbatch_size].to(device)
+        yb = y[start:start + microbatch_size].to(device)
+        logits = model(xb, cached, record=monitor_path is not None)
+        loss = F.cross_entropy(logits.flatten(0, 1), yb.flatten(), reduction="sum") / y.numel()
+        loss.backward()
+        if monitor_path is not None:
+            monitor.record(model, cached, measurements, include_spectra=start == 0)
+        model.activations = []
+        total_loss += loss.detach()
+        del logits, loss
+    if model.orthogonalized:
+        torch.autograd.backward(tuple(weights.values()), tuple(w.grad for w in cached.values()))
+    if monitor_path is not None:
+        monitor.save(measurements, monitor_path)
+    return total_loss.item()
 
 
 @torch.no_grad()
-def evaluate(model, data, cfg, rng) -> dict[str, float]:
+def evaluate(model, data, cfg):
     model.eval()
-    out = {}
-    for split in ("train", "val"):
-        pos = torch.zeros(cfg.seq_len, device=cfg.device)  # mean loss at each position in the window
-        for _ in range(cfg.eval_batches):
-            x, y = data.batch(split, cfg.batch_size, cfg.seq_len, rng)
-            logits = model(x)[0]
-            pos += F.cross_entropy(logits.transpose(1, 2), y, reduction="none").mean(0) / cfg.eval_batches
-        out[f"{split}/loss"] = pos.mean().item()
-        if isinstance(data, CopyTask) and split == "val":  # accuracy on the K recalled symbols
-            k = data.k
-            out["val/recall_loss"] = pos[-k:].mean().item()
-            out["val/recall_acc"] = (logits[:, -k:].argmax(-1) == y[:, -k:]).float().mean().item()
-        if split == "val":  # how much the model gains from longer context
-            for a, b in POS_BUCKETS:
-                if a < cfg.seq_len:
-                    out[f"val/loss_pos{a}-{b}"] = pos[a:b].mean().item()
-    model.train()
-    return out
+    rng = np.random.default_rng(cfg.seed + 1)  # identical windows on every evaluation
+    weights = model.effective_weights()
+    loss_sum = torch.zeros((), device=cfg.device)
+    correct = torch.zeros((), device=cfg.device)
+    count = 0
+    for _ in range(cfg.eval_batches):
+        x, y = data.batch("val", cfg.batch_size, cfg.seq_len, rng)
+        for start in range(0, len(x), cfg.microbatch_size):
+            xb = x[start:start + cfg.microbatch_size].to(cfg.device)
+            yb = y[start:start + cfg.microbatch_size].to(cfg.device)
+            logits = model(xb, weights)
+            loss_sum += F.cross_entropy(logits.flatten(0, 1), yb.flatten(), reduction="sum")
+            correct += (logits.argmax(-1) == yb).sum()
+            count += yb.numel()
+    loss = loss_sum.item() / count
+    return {"val_loss": loss, "val_perplexity": math.exp(loss), "val_accuracy": correct.item() / count}
 
 
-def train(cfg: TrainConfig) -> dict:
+@app.function(image=image, gpu="T4", timeout=24 * 60 * 60,
+              secrets=[modal.Secret.from_name("wandb-secret")],
+              volumes={DATA_DIR: data_volume, EXPERIMENTS_DIR: runs_volume})
+def train(config: dict) -> dict:
+    cfg = TrainConfig(**{**config, "device": "cuda", "data_dir": DATA_DIR, "out_dir": EXPERIMENTS_DIR})
+    cfg.validate()
     torch.manual_seed(cfg.seed)
-    rng, eval_rng_seed = np.random.default_rng(cfg.seed), cfg.seed + 1
-    name = cfg.run_name or f"rnn_{cfg.tokenizer}_L{cfg.n_layers}_h{cfg.d_hidden}_{cfg.optimizer}_{cfg.init}_orth-{cfg.orth_mode}-{cfg.orth_agg}_{time.strftime('%Y%m%d-%H%M%S')}"
+    rng = np.random.default_rng(cfg.seed)
+    data = TokenData(cfg.data_dir)
+    for split in data.splits:
+        if cfg.seq_len >= len(data.splits[split]):
+            raise ValueError(f"seq_len is too large for {split}")
+    name = cfg.run_name or f"{cfg.mode}_T{cfg.seq_len}_{uuid4().hex[:8]}"
     out = Path(cfg.out_dir) / name
-    out.mkdir(parents=True, exist_ok=True)
-
-    if cfg.task == "copy":
-        data = CopyTask(cfg.copy_delay, cfg.copy_k, device=cfg.device)
-        cfg.seq_len, cfg.sample_tokens = data.seq_len, 0
-        print(f"copy task: delay {cfg.copy_delay}, T={data.seq_len}, memoryless loss {data.baseline_loss:.4f}")
-    else:
-        data = TokenData(cfg.data_dir, cfg.tokenizer, cfg.device)
-    (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
-    model = RNNLM(data.vocab_size, cfg.d_embed, cfg.d_hidden, cfg.n_layers, cfg.dropout, cfg.init).to(cfg.device)
-    opt = make_optimizer(model, cfg)
-    orth = OrthConfig(cfg.orth_mode, cfg.orth_spec, cfg.orth_tau, cfg.orth_p, cfg.orth_max_gain, cfg.orth_every,
-                      cfg.ns_quintic_steps, cfg.ns_cubic_steps, cfg.orth_agg, cfg.orth_dtype)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"run {name}: {n_params / 1e6:.2f}M params on {cfg.device} -> {out}")
-
+    out.mkdir(parents=True, exist_ok=False)  # never silently overwrite another run
+    (out / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+    (out / "vocab.json").write_text(json.dumps(data.chars))
+    model_type = OrthRNN if cfg.mode == "forward" else RNN
+    model = model_type(data.vocab_size, cfg.d_embed, cfg.d_hidden, cfg.n_layers).to(cfg.device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     run = None
     if cfg.wandb:
         import wandb
-
         run = wandb.init(project=cfg.wandb_project, name=name, group=cfg.wandb_group or None,
-                         config=dataclasses.asdict(cfg))
-    metrics_file = (out / "metrics.jsonl").open("a")
-
-    def log(row: dict):
-        metrics_file.write(json.dumps(row) + "\n")
-        metrics_file.flush()
+                         config=asdict(cfg), dir=str(out))
+    fields = ["step", "tokens", "train_loss", "grad_norm", "train_seconds", "tokens_per_sec",
+              "val_loss", "val_perplexity", "val_accuracy", "jacobians_path"]
+    train_seconds = 0.0
+    best_loss = float("inf")
+    completed = False
+    try:
+        with (out / "metrics.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            for step in range(1, cfg.max_steps + 1):
+                model.train()
+                start = time.perf_counter()
+                x, y = data.batch("train", cfg.batch_size, cfg.seq_len, rng)
+                optimizer.zero_grad(set_to_none=True)
+                is_eval = step % cfg.eval_interval == 0 or step == cfg.max_steps
+                is_log = step == 1 or step % cfg.log_interval == 0 or is_eval
+                path = out / "jacobians" / f"step_{step:06d}.npz" if cfg.monitor and is_log else None
+                loss = backward_batch(model, x, y, cfg.microbatch_size, monitor_path=path)
+                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip or float("inf"),
+                                                     error_if_nonfinite=True).item()
+                optimizer.step()
+                if torch.device(cfg.device).type == "cuda":
+                    torch.cuda.synchronize(cfg.device)
+                train_seconds += time.perf_counter() - start
+                tokens = step * cfg.batch_size * cfg.seq_len
+                row = dict(step=step, tokens=tokens, train_loss=loss, grad_norm=norm,
+                           train_seconds=train_seconds, tokens_per_sec=tokens / train_seconds)
+                if path is not None:
+                    row["jacobians_path"] = str(path.relative_to(out))
+                if is_eval:
+                    row.update(evaluate(model, data, cfg))
+                    checkpoint = dict(config=asdict(cfg), model=model.state_dict(),
+                                      optimizer=optimizer.state_dict(), step=step, chars=data.chars)
+                    torch.save(checkpoint, out / "last.pt")
+                    if row["val_loss"] < best_loss:
+                        best_loss = row["val_loss"]
+                        torch.save(checkpoint, out / "best.pt")
+                if is_log:
+                    writer.writerow(row)
+                    f.flush()
+                    if run is not None:
+                        run.log(row, step=step)
+                    print(f"{name} step {step}: loss={loss:.4f}" +
+                          (f" val={row['val_loss']:.4f}" if is_eval else ""), flush=True)
+        completed = True
+        return {"run": name, "out_dir": str(out), **row}
+    finally:
         if run is not None:
-            run.log(row, step=row["step"])
-
-    t0, tokens = time.time(), 0
-    for step in range(cfg.max_steps + 1):
-        if step % cfg.eval_interval == 0 or step == cfg.max_steps:
-            ev = evaluate(model, data, cfg, np.random.default_rng(eval_rng_seed))  # same eval batches every time
-            log({"step": step, **ev})
-            extra = f" | recall acc {ev['val/recall_acc']:.3f}" if "val/recall_acc" in ev else ""
-            print(f"step {step:5d} | train {ev['train/loss']:.4f} | val {ev['val/loss']:.4f}{extra}")
-        if step == cfg.max_steps:
-            break
-
-        for g in opt.param_groups:
-            g["lr"] = lr_at(step, cfg)
-        if step == cfg.orth_start_step:
-            for layer in model.layers:
-                layer.orth = orth
-        if cfg.orth_end_step and step == cfg.orth_end_step:
-            for layer in model.layers:
-                layer.orth = OrthConfig()
-        x, y = data.batch("train", cfg.batch_size, cfg.seq_len, rng)
-        diag_step = cfg.diag_interval > 0 and step % cfg.diag_interval == 0
-        orth_on = cfg.orth_mode != "none" and step >= cfg.orth_start_step and not (
-            cfg.orth_end_step and step >= cfg.orth_end_step)
-        if diag_step and orth_on:
-            rng_state = torch.cuda.get_rng_state(x.device) if x.is_cuda else torch.get_rng_state()
-        logits, _ = model(x, record=diag_step)
-        loss = F.cross_entropy(logits.flatten(0, 1), y.flatten())
-
-        opt.zero_grad(set_to_none=True)
-        if diag_step:
-            diagnostics.retain_hidden_grads(model)
-        loss.backward()
-        if diag_step:
-            path = diagnostics.save(diagnostics.collect(model), out / "diagnostics" / f"step_{step:06d}.npz")
-        model.hidden_states = []
-        if diag_step and orth_on:
-            log({"step": step, **grad_cosine(model, x, y, rng_state)})
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip if cfg.grad_clip > 0 else float("inf"))
-        opt.step()
-
-        tokens += x.numel()
-        if step % 10 == 0:
-            dt = time.time() - t0
-            log({"step": step, "train/loss_step": loss.item(), "train/grad_norm": grad_norm.item(),
-                 "lr": opt.param_groups[0]["lr"], "tokens_per_sec": tokens / dt})
-            t0, tokens = time.time(), 0
-
-    torch.save({"config": dataclasses.asdict(cfg), "model": model.state_dict(), "step": cfg.max_steps},
-               out / "final.pt")
-    result = {"run": name, "out_dir": str(out), **ev}
-    if cfg.sample_tokens > 0:
-        enc = data.tokenizer
-        model.eval()
-        start = torch.tensor([enc.encode("\n")], device=cfg.device)
-        sample = enc.decode(model.generate(start, cfg.sample_tokens)[0].tolist())
-        (out / "sample.txt").write_text(sample)
-        print("---- sample ----\n" + sample + "\n----------------")
-        result["sample"] = sample
-    metrics_file.close()
-    if run is not None:
-        run.summary.update({k: v for k, v in result.items() if k != "sample"})
-        run.finish()
-    return result
+            run.finish(exit_code=0 if completed else 1)
+        runs_volume.commit()
 
 
-def parse_args(argv=None) -> TrainConfig:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for f in dataclasses.fields(TrainConfig):
-        if f.name == "extra":
-            continue
-        flag = "--" + f.name.replace("_", "-")
-        if f.type in (bool, "bool"):
-            p.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default)
-        else:
-            typ = {"int": int, "float": float, "str": str}.get(f.type, f.type) if isinstance(f.type, str) else f.type
-            p.add_argument(flag, type=typ, default=f.default)
-    return TrainConfig(**vars(p.parse_args(argv)))
-
-
-if __name__ == "__main__":
-    train(parse_args())
+@app.local_entrypoint()
+def main(seq_lengths: str = "64,128,256", modes: str = "none,forward", max_steps: int = 3000,
+         batch_size: int = 256, microbatch_size: int = 128, d_embed: int = 128,
+         d_hidden: int = 512, n_layers: int = 1, lr: float = 0.002, weight_decay: float = 0.0,
+         grad_clip: float = 1.0, log_interval: int = 10, monitor: bool = True,
+         eval_interval: int = 250, eval_batches: int = 10, seed: int = 42,
+         wandb: bool = False, wandb_project: str = "182_final_project"):
+    """Prepare data on Modal, then dispatch the sequence-length/model sweep."""
+    group = uuid4().hex[:8]
+    base = TrainConfig(max_steps=max_steps, batch_size=batch_size, microbatch_size=microbatch_size,
+                       d_embed=d_embed, d_hidden=d_hidden, n_layers=n_layers, lr=lr,
+                       weight_decay=weight_decay, grad_clip=grad_clip, log_interval=log_interval,
+                       monitor=monitor, eval_interval=eval_interval, eval_batches=eval_batches,
+                       seed=seed, wandb=wandb, wandb_project=wandb_project, wandb_group=group)
+    configs = [replace(base, seq_len=int(length), mode=mode.strip(),
+                       run_name=f"{mode.strip()}_T{int(length)}_{group}")
+               for length in seq_lengths.split(",") for mode in modes.split(",")]
+    for cfg in configs:
+        cfg.validate()
+    prepare_data.remote()
+    for result in train.map([asdict(cfg) for cfg in configs]):
+        print(result)
