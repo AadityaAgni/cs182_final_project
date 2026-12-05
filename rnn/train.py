@@ -20,8 +20,8 @@ from rnn.models import RNN, OrthRNN
 from rnn.utils import monitor
 
 
-DATA_DIR = "/root/rnn/dataset"
-EXPERIMENTS_DIR = "/root/rnn/experiments"
+DATA_DIR = "/dataset"
+EXPERIMENTS_DIR = "/experiments"
 app = modal.App("182_rnn")
 image = modal.Image.debian_slim().uv_pip_install("torch", "numpy", "wandb").add_local_python_source("rnn")
 data_volume = modal.Volume.from_name("cs182-tinyshakespeare", create_if_missing=True)

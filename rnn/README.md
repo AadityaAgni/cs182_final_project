@@ -66,11 +66,11 @@ These commands launch training only when explicitly invoked.
 
 ## Data and outputs
 
-`data.py` downloads Tiny Shakespeare on Modal into `/root/rnn/dataset/input.txt`
+`data.py` downloads Tiny Shakespeare on Modal into `/dataset/input.txt`
 in the `cs182-tinyshakespeare` volume, encodes characters and splits the text
 contiguously into 90% train / 10% validation.
 Validation windows are fixed across evaluations. Each experiment saves under
-`/root/rnn/experiments/<run_name>/` in the `182-rnn-runs` volume:
+`/experiments/<run_name>/` in the `182-rnn-runs` volume:
 
 - `config.json` and `vocab.json`.
 - `metrics.csv`: loss, pre-clipping parameter gradient norm, validation
