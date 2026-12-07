@@ -13,12 +13,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import models
-from models import MLP, OrthogonalizedMLP
+from models import MLP, OrthogonalizedMLP, ORTHO_MODES
+from monitor import shattered_gradient_stats, fixed_shatter_probe, representation_rank_stats
 
 models.NS_DTYPE = torch.float16  # 2080 Ti: no bf16 tensor cores; fp16 is faster and more precise here
 
 OUT = os.path.join(os.path.dirname(__file__), "lr_sweep_results")
 COS_EVERY = 100
+SHATTER_EVERY = 200
 
 
 def load_cifar(device, root="/data/cifar10/cifar-10-batches-py"):
@@ -55,7 +57,8 @@ def train(mode, lr, L, device, epochs=10, batch_size=128, seed=0):
     model = (MLP(L, "CIFAR10") if mode == "none"
              else OrthogonalizedMLP(L, "CIFAR10", ortho_layers=ortho, mode=mode)).to(device)
     opt = torch.optim.SGD(model.parameters(), lr=lr)
-    log = dict(mode=mode, lr=lr, L=L, epochs=[], cos=[], status="running")
+    log = dict(mode=mode, lr=lr, L=L, epochs=[], cos=[], shatter=[], rank=[], status="running")
+    shatter_path, shatter_proj = fixed_shatter_probe(xte[:64].view(-1, 3, 32, 32), yte[:64], num_classes=10)
     path = os.path.join(OUT, f"L{L}_{mode}_lr{lr:g}.json")
     step, t0 = 0, time.time()
     for ep in range(epochs):
@@ -67,6 +70,9 @@ def train(mode, lr, L, device, epochs=10, batch_size=128, seed=0):
             x, y = xtr[idx], ytr[idx]
             if mode == "backward" and step % COS_EVERY == 0:
                 log["cos"].append((step, true_grad_cos(model, x, y)))
+            if step % SHATTER_EVERY == 0:
+                log["shatter"].append((step, shattered_gradient_stats(model, shatter_path, shatter_proj)))
+                log["rank"].append((step, representation_rank_stats(model, xte[:256])))
             logits = model(x)
             loss = F.cross_entropy(logits, y)
             opt.zero_grad()
@@ -110,19 +116,21 @@ def summary():
         e = r["epochs"][-1] if r["epochs"] else {}
         best = max((x["test_acc"] for x in r["epochs"]), default=float("nan"))
         cos = np.mean([c for _, c in r["cos"]]) if r["cos"] else float("nan")
+        sh = r.get("shatter") or []
+        sh1 = sh[-1][1].get("shatter/x/lag1", float("nan")) if sh else float("nan")
         rows.append((r["mode"], r["lr"], r["status"], len(r["epochs"]), e.get("train_loss", float("nan")),
                      e.get("train_acc", float("nan")), e.get("test_acc", float("nan")), best,
-                     e.get("grad_ratio_first_last", float("nan")), cos))
+                     e.get("grad_ratio_first_last", float("nan")), cos, sh1))
     rows.sort()
-    print(f"{'mode':9s} {'lr':>7s} {'status':9s} {'ep':>2s} {'trainloss':>9s} {'trainacc':>8s} "
-          f"{'testacc':>7s} {'best':>6s} {'g1/gL':>8s} {'cos':>6s}")
-    for m, lr, s, ep, tl, ta, te, b, gr, c in rows:
-        print(f"{m:9s} {lr:7g} {s:9s} {ep:2d} {tl:9.4f} {ta:8.4f} {te:7.4f} {b:6.4f} {gr:8.3g} {c:6.3f}")
+    print(f"{'mode':22s} {'lr':>7s} {'status':9s} {'ep':>2s} {'trainloss':>9s} {'trainacc':>8s} "
+          f"{'testacc':>7s} {'best':>6s} {'g1/gL':>8s} {'cos':>6s} {'x_lag1':>6s}")
+    for m, lr, s, ep, tl, ta, te, b, gr, c, s1 in rows:
+        print(f"{m:22s} {lr:7g} {s:9s} {ep:2d} {tl:9.4f} {ta:8.4f} {te:7.4f} {b:6.4f} {gr:8.3g} {c:6.3f} {s1:6.3f}")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["none", "forward", "backward"])
+    p.add_argument("--mode", choices=["none", *ORTHO_MODES])
     p.add_argument("--lr", type=float)
     p.add_argument("--L", type=int, default=32)
     p.add_argument("--epochs", type=int, default=10)

@@ -1,9 +1,9 @@
 import modal
-from models import MLP, OrthogonalizedMLP
+from models import MLP, OrthogonalizedMLP, ORTHO_MODES
 GPU = ["L4", "A10G", "L40S"]  # cheapest first; Modal falls back down the list when one is scarce
 CKPT_DIR = "/checkpoints"
 CKPT_EVERY = 10
-MODES = ("none", "forward", "backward")  # "none" = plain MLP baseline
+MODES = ("none", *ORTHO_MODES)  # "none" = plain MLP baseline
 
 app = modal.App("182_final_project")
 image = (
@@ -22,7 +22,7 @@ data_volume = modal.Volume.from_name("cs182-cifar10", create_if_missing=True)
     volumes={CKPT_DIR: volume, "/data": data_volume},
 )
 def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128, lr: float = 1e-3,
-          hidden: int = 512, jacobian_every: int = 50):
+          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50):
     import os
     import torch
     import torch.nn as nn
@@ -30,7 +30,8 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
     from torchvision import datasets, transforms
     import tqdm
     import wandb
-    from monitor import log_jacobians
+    from monitor import (log_jacobians, shattered_gradient_stats, fixed_shatter_probe,
+                         representation_rank_stats)
 
     if mode not in MODES:
         raise ValueError(f"Unknown mode {mode!r}; choose from {MODES}")
@@ -48,7 +49,8 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
     name = f"mlp_L{L}_{mode}" + (f"_lr{lr:g}" if lr != 1e-3 else "")
     config = dict(num_layers=L, mode=mode, ortho_layers=ortho_layers, epochs=epochs,
                   batch_size=batch_size, lr=lr, hidden=hidden, optimizer="SGD", dataset="CIFAR10",
-                  jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=jacobian_every)
+                  jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=jacobian_every,
+                  shatter_every=shatter_every, shatter_points=128)
     if mode == "none":
         model = MLP(num_layers=L, dataset="CIFAR10", width=hidden)
     else:
@@ -57,6 +59,9 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
     model = model.to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=lr)
     loss_fn = nn.CrossEntropyLoss()
+    probe_x = torch.stack([test_ds[i][0] for i in range(256)]).to(device)  # fixed probe batch
+    probe_y = torch.tensor([test_ds[i][1] for i in range(256)], device=device)
+    shatter_path, shatter_proj = fixed_shatter_probe(probe_x, probe_y, num_classes=10, num_points=128)
 
     step = 0
     with wandb.init(project="182_final_project", name=name, group=group, config=config) as run:
@@ -81,6 +86,9 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
                     log_jacobians(model.activations, path)
                     step_log["jacobians/path"] = path
                 model.activations.clear()
+                if step % shatter_every == 0:  # before the update, so step 0 = init
+                    step_log.update(shattered_gradient_stats(model, shatter_path, shatter_proj))
+                    step_log.update(representation_rank_stats(model, probe_x))
                 optimizer.step()
 
                 total_loss += loss.item() * x.size(0)
@@ -125,7 +133,7 @@ def evaluate(model, loader, device):
 
 @app.local_entrypoint()
 def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward", epochs: int = 10,
-         jacobian_every: int = 50, lrs: str = "1e-3"):
+         jacobian_every: int = 50, lrs: str = "1e-3", shatter_every: int = 50):
     import uuid
 
     layers = [int(L) for L in num_layers.split(",")]
@@ -137,7 +145,8 @@ def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward
     runs = [(L, m, lr) for m in mode_list for L in layers for lr in lr_list]
     group = uuid.uuid4().hex  # shared wandb group so the whole sweep shows up together
     # One container per (depth, mode, lr), all in parallel.
-    handles = [train.spawn(L, m, group, epochs=epochs, lr=lr, jacobian_every=jacobian_every) for L, m, lr in runs]
+    handles = [train.spawn(L, m, group, epochs=epochs, lr=lr, jacobian_every=jacobian_every,
+                           shatter_every=shatter_every) for L, m, lr in runs]
     for (L, m, lr), h in zip(runs, handles):
         try:
             print(f"L={L} mode={m} lr={lr:g}: final test accuracy {h.get():.4f}")
