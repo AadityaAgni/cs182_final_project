@@ -84,10 +84,6 @@ def train(L: int, mode: str, group: str, epochs: int = 20, batch_size: int = 128
                 x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
                 logits = model(x)
                 loss = loss_fn(logits, y)
-                if not torch.isfinite(loss) and not run.summary.get("diverged"):  # note it, keep training
-                    run.summary["diverged"] = True
-                    run.summary["diverged_step"] = step
-                    print(f"[{name}] loss is not finite at step {step}")
 
                 optimizer.zero_grad()
                 for h in model.activations:
