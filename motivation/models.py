@@ -118,12 +118,34 @@ class _OrthoJacobianLayer(torch.autograd.Function):
         return grad_x, grad_w, grad_b
 
 
+# OrthogonalizedMLP modes:
+#   forward           relu(√2·polar(W) h + b)    J = √2 D Q    isometric only in expectation (RMS)
+#   forward_rescaled  forward, plus backward-only per-sample rescale ‖dL/dh_in‖ := ‖dL/dh_out‖
+#                     (exact norm preservation; weight grads stay true given dL/dh_out)
+#   backward          relu forward, Jacobian replaced by polar(D W) in backward only (_OrthoJacobianLayer)
+ORTHO_MODES = ("forward", "forward_rescaled", "backward")
+
+
+def restore_grad_norm(x: torch.Tensor, layer_fn) -> torch.Tensor:
+    """out = layer_fn(x) unchanged; in backward, dL/dx is rescaled per sample to ‖dL/dout‖.
+    x is aliased first so the rescale only touches the gradient flowing through this layer, and runs
+    before any hook the previous layer put on x."""
+    if not (torch.is_grad_enabled() and x.requires_grad):
+        return layer_fn(x)
+    x = x.view_as(x)
+    store = {}
+    out = layer_fn(x)
+    out.register_hook(lambda g: store.__setitem__("norm", g.norm(dim=-1, keepdim=True)))
+    x.register_hook(lambda g: g * (store["norm"] / (g.norm(dim=-1, keepdim=True) + 1e-12)))
+    return out
+
+
 class OrthogonalizedMLP(MLP):
     def __init__(self, num_layers: int, dataset: str, ortho_layers: list[int], mode: str = "forward",
                  init: str = "kaiming", width: int | None = None, rtol: float = 1e-6):
         super().__init__(num_layers, dataset, init=init, width=width)
-        if mode not in ("forward", "backward"):
-            raise ValueError(f"Unknown mode {mode!r}; choose 'forward' or 'backward'")
+        if mode not in ORTHO_MODES:
+            raise ValueError(f"Unknown mode {mode!r}; choose from {ORTHO_MODES}")
         bad = [i for i in ortho_layers if not 0 <= i < num_layers]
         if bad:
             raise ValueError(f"ortho_layers {bad} out of range [0, {num_layers})")
@@ -135,11 +157,12 @@ class OrthogonalizedMLP(MLP):
         """h^(i) = relu(W h^(i-1) + b), orthogonalized per self.mode if i is selected."""
         if i not in self.ortho_layers:
             return self.act(layer(x))
-        if self.mode == "forward":
+        if self.mode in ("forward", "forward_rescaled"):
             # √2 = ReLU gain (as in Kaiming init): ReLU zeroes ~half the units, so an isometric W alone
             # would shrink activations and gradients by ~√2 per layer.
             W = polar(layer.weight, self.rtol) * nn.init.calculate_gain("relu")
-            return self.act(F.linear(x, W, layer.bias))
+            fn = lambda v: self.act(F.linear(v, W, layer.bias))
+            return restore_grad_norm(x, fn) if self.mode == "forward_rescaled" else fn(x)
         return _OrthoJacobianLayer.apply(x, layer.weight, layer.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
