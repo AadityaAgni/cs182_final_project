@@ -60,35 +60,3 @@ modal run --detach main.py --methods baseline,forward --num-layers 4,8,16,32,64 
 Fixed: SGD (no momentum, no weight decay), batch size 128, width 512, checkpoint every 5 epochs.
 `--detach` keeps the runs going if the local `modal run` exits. On pre-Ampere GPUs (T4) backward mode's Newton–Schulz
 steps run in float16 instead of bfloat16 (recorded as `ns_dtype` in the config).
-
-### What each run logs
-
-wandb (project `182_final_project`):
-- every step: `train/loss_step`, `grad_norm/h{l}` (batch gradient norm at each hidden layer)
-- every 50 steps: `shatter/*` (shattered-gradients cosines along an input path), `rank/*` (effective rank and mean
-  pairwise cosine of each layer's representations on a fixed probe batch)
-- every epoch: `train/loss`, `train/acc`, `test/loss`, `test/acc`
-- the run config, and the checkpoints as model artifacts
-
-Modal volume `182-checkpoints`, under `<wandb run id>/`:
-- `config.json`: every hyperparameter of the run
-- `jacobians/step_XXXXXX.npz` every 50 steps: `layer_{i}_to_{i+1}` (singular values of the Jacobian between
-  consecutive recorded activations, first example of the batch) and `grad_norms_{i}_{i+1}` (batch gradient norm)
-- `epoch_{5,10,15,20}.pt`: weights, optimizer state, config
-
-The recorded activations are the post-activations `h⁽ⁱ⁾`, except for `residual`, which records the pre-activations
-`a⁽ⁱ⁾` (so its Jacobians and gradient norms are w.r.t. `a⁽ⁱ⁾`). Jacobians are measured through each model's actual
-backward pass, so for `backward` they are the modified map `Q`, not `D W`.
-
-## Figures
-
-```bash
-uv run python visualization/visualize.py --group final --seed 0     # -> visualization/figures/final_s0/
-```
-
-Takes the latest finished run of each (method, depth) with that seed in the group, downloads its metrics (wandb) and
-Jacobian files (Modal volume) into `visualization/data/<run id>/` once, and draws: per-epoch train/test loss and accuracy,
-final test accuracy vs depth, gradient norm vs layer at several epochs, Jacobian condition number vs layer, heatmaps of
-σ_max / smallest σ / spectral entropy / gradient norm over training, σ_max and σ_min vs layer, spectral spread, early-
-layer spectral norm over training, depth profiles, first-to-last-layer gradient ratio, and pooled spectra. It also
-reads runs made by the earlier `motivation/` scripts.
