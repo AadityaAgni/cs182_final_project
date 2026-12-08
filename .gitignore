@@ -16,3 +16,5 @@ visualize*
 viz*
 *.log
 /results/
+/visualization/data/
+/visualization/figures/
