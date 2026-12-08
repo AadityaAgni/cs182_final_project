@@ -56,7 +56,3 @@ modal run --detach main.py --methods baseline,forward --num-layers 4,8,16,32,64 
 | `--epochs` | `20` | |
 | `--group` | random | wandb group |
 | `--gpu` | `T4` | e.g. `L4` for backward mode at depth ≥ 32 (20 epochs may not fit the 24 h timeout on a T4) |
-
-Fixed: SGD (no momentum, no weight decay), batch size 128, width 512, checkpoint every 5 epochs.
-`--detach` keeps the runs going if the local `modal run` exits. On pre-Ampere GPUs (T4) backward mode's Newton–Schulz
-steps run in float16 instead of bfloat16 (recorded as `ns_dtype` in the config).
