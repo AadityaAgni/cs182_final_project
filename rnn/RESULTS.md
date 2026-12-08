@@ -1,6 +1,6 @@
 # RNN results
 
-Snapshot: 2026-12-06 22:45 PST. Training source: commit `7f1c7ab` on `rishi-rnn`. Metrics retrieved from W&B; links below point to the source runs.
+Updated: 2026-12-07 (all eight learning-rate sweep runs completed). Training source: commit `7f1c7ab` on `rishi-rnn`. Metrics retrieved from W&B; links below point to the source runs.
 
 ## Shared setup
 
@@ -36,20 +36,20 @@ At this shared learning rate and budget, baseline has lower validation loss for 
 
 ## Learning-rate sweep
 
-Seed 42 only, with the same setup and budget. The 0.002 runs are fresh runs, separate from the three-seed comparison. Seven runs have finished; baseline at 0.004 is still running at this snapshot. For an unfinished run, latest validation loss belongs to the evaluation update shown, not its latest training update.
+Seed 42 only, with the same setup and budget. All eight runs finished at update 1,250. The 0.002 runs are fresh runs, separate from the three-seed comparison. Lower validation loss is better.
 
-| Model | Learning rate | Status | Latest training update | Latest eval update | Latest validation loss | Best observed validation loss | Best update | Run |
-|---|---:|---|---:|---:|---:|---:|---:|---|
-| Baseline | 0.0005 | finished | 1250 | 1250 | 1.5956 | 1.5956 | 1250 | [e7r4idb2](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/e7r4idb2) |
-| Baseline | 0.001 | finished | 1250 | 1250 | 1.5512 | 1.5512 | 1250 | [76b0najj](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/76b0najj) |
-| Baseline | 0.002 | finished | 1250 | 1250 | 1.5865 | 1.5636 | 750 | [wyf9gd11](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/wyf9gd11) |
-| Baseline | 0.004 | running | 860 | 750 | 1.5614 | 1.5614 | 750 | [plk5uqsz](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/plk5uqsz) |
-| Forward orth | 0.0005 | finished | 1250 | 1250 | 1.9792 | 1.9792 | 1250 | [v064m1vt](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/v064m1vt) |
-| Forward orth | 0.001 | finished | 1250 | 1250 | 1.9205 | 1.9205 | 1250 | [3lec1ibz](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/3lec1ibz) |
-| Forward orth | 0.002 | finished | 1250 | 1250 | 1.8731 | 1.8731 | 1250 | [sol99ohu](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/sol99ohu) |
-| Forward orth | 0.004 | finished | 1250 | 1250 | 1.8407 | 1.8407 | 1250 | [3o1efmw5](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/3o1efmw5) |
+| Model | Learning rate | Final validation loss | Best observed validation loss | Best update | Run |
+|---|---:|---:|---:|---:|---|
+| Baseline | 0.0005 | 1.5956 | 1.5956 | 1250 | [e7r4idb2](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/e7r4idb2) |
+| Baseline | 0.001 | 1.5512 | 1.5512 | 1250 | [76b0najj](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/76b0najj) |
+| Baseline | 0.002 | 1.5865 | 1.5636 | 750 | [wyf9gd11](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/wyf9gd11) |
+| Baseline | 0.004 | 1.6012 | 1.5614 | 750 | [plk5uqsz](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/plk5uqsz) |
+| Forward orth | 0.0005 | 1.9792 | 1.9792 | 1250 | [v064m1vt](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/v064m1vt) |
+| Forward orth | 0.001 | 1.9205 | 1.9205 | 1250 | [3lec1ibz](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/3lec1ibz) |
+| Forward orth | 0.002 | 1.8731 | 1.8731 | 1250 | [sol99ohu](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/sol99ohu) |
+| Forward orth | 0.004 | 1.8407 | 1.8407 | 1250 | [3o1efmw5](https://forge.coreweave.com/wandb/rishi_a/182_final_project/runs/3o1efmw5) |
 
-Among completed runs, the best observed baseline validation loss is at learning rate 0.001, and the best forward-orth loss is at 0.004. The baseline 0.004 comparison remains provisional. One seed per learning rate does not measure seed variability.
+The best tested learning rates are **0.001 for baseline** (validation loss **1.5512**) and **0.004 for forward orth** (**1.8407**). Baseline achieves lower validation loss at every tested learning rate. Forward orth reaches its best observed checkpoint at the final update for every learning rate, and its best learning rate is the highest tested, so this sweep does not establish its optimum beyond the tested range. One seed per learning rate does not measure seed variability.
 
 ## Recurrent Jacobian spectra
 
