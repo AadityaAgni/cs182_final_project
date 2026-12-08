@@ -1,9 +1,9 @@
 import modal
-from models import MLP, OrthogonalizedMLP, ORTHO_MODES
+from models import MLP, OrthogonalizedMLP, AlphaResidualMLP, ORTHO_MODES, ALPHA_MODES
 GPU = ["L4", "A10G", "L40S"]  # cheapest first; Modal falls back down the list when one is scarce
 CKPT_DIR = "/checkpoints"
 CKPT_EVERY = 10
-MODES = ("none", *ORTHO_MODES)  # "none" = plain MLP baseline
+MODES = ("none", *ORTHO_MODES, *ALPHA_MODES)  # "none" = plain MLP baseline
 
 app = modal.App("182_final_project")
 image = (
@@ -22,7 +22,7 @@ data_volume = modal.Volume.from_name("cs182-cifar10", create_if_missing=True)
     volumes={CKPT_DIR: volume, "/data": data_volume},
 )
 def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128, lr: float = 1e-3,
-          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50):
+          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50, c: float = 1.0):
     import os
     import torch
     import torch.nn as nn
@@ -45,14 +45,19 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
 
     # Orthogonalize every hidden->hidden Jacobian; skip the input projection (hidden[0]) and the
     # readout, matching where a residual baseline would (not) have skip connections.
-    ortho_layers = list(range(1, L)) if mode != "none" else []
-    name = f"mlp_L{L}_{mode}" + (f"_lr{lr:g}" if lr != 1e-3 else "")
-    config = dict(num_layers=L, mode=mode, ortho_layers=ortho_layers, epochs=epochs,
+    is_alpha = mode in ALPHA_MODES
+    ortho_layers = list(range(1, L)) if mode != "none" else []  # alpha modes: the residual layers
+    name = (f"mlp_L{L}_{mode}" + (f"_c{c:g}" if is_alpha else "")
+            + (f"_lr{lr:g}" if lr != 1e-3 else ""))
+    config = dict(num_layers=L, mode=mode, ortho_layers=ortho_layers, epochs=epochs, c=c if is_alpha else None,
                   batch_size=batch_size, lr=lr, hidden=hidden, optimizer="SGD", dataset="CIFAR10",
                   jacobian_sample=0, jacobian_chunk_size=128, jacobian_every=jacobian_every,
                   shatter_every=shatter_every, shatter_points=128)
     if mode == "none":
         model = MLP(num_layers=L, dataset="CIFAR10", width=hidden)
+    elif is_alpha:
+        model = AlphaResidualMLP(num_layers=L, dataset="CIFAR10", realization=mode.removeprefix("alpha_"),
+                                 c=c, width=hidden)
     else:
         model = OrthogonalizedMLP(num_layers=L, dataset="CIFAR10", ortho_layers=ortho_layers,
                                   mode=mode, width=hidden)
@@ -81,6 +86,8 @@ def train(L: int, mode: str, group: str, epochs: int = 10, batch_size: int = 128
                 step_log = {"train/loss_step": loss.item()}
                 grad_norms = torch.stack([h.grad.norm() for h in model.activations]).tolist()
                 step_log.update({f"grad_norm/h{l}": g for l, g in enumerate(grad_norms)})
+                if is_alpha:  # every alpha mode (constant for the analytical ones), per residual layer
+                    step_log.update({f"alpha/l{l + 1}": a for l, a in enumerate(model.alphas.tolist())})
                 if measure:
                     path = f"{CKPT_DIR}/{run.id}/jacobians/step_{step:06d}.npz"
                     log_jacobians(model.activations, path)
@@ -133,7 +140,10 @@ def evaluate(model, loader, device):
 
 @app.local_entrypoint()
 def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward", epochs: int = 10,
-         jacobian_every: int = 50, lrs: str = "1e-3", shatter_every: int = 50):
+         jacobian_every: int = 50, lrs: str = "1e-3", shatter_every: int = 50,
+         cs: str = "0.01,0.05,0.1,0.2", c_learned: float = 1.0):
+    """cs: c values swept for the fixed-alpha modes (alpha_analytical, alpha_analytical_weak).
+    c_learned: single c for the learned modes (alpha initialized to c_learned / L), one run per lr."""
     import uuid
 
     layers = [int(L) for L in num_layers.split(",")]
@@ -142,13 +152,25 @@ def main(num_layers: str = "2,4,8,16,32,64", modes: str = "none,forward,backward
     if bad:
         raise ValueError(f"Unknown modes {bad}; choose from {MODES}")
     lr_list = [float(lr) for lr in lrs.split(",")]
-    runs = [(L, m, lr) for m in mode_list for L in layers for lr in lr_list]
+    c_list = [float(c) for c in cs.split(",")]
+
+    def c_values(mode):
+        if mode in ("alpha_analytical", "alpha_analytical_weak"):
+            return c_list
+        if mode in ALPHA_MODES:
+            return [c_learned]
+        return [None]  # non-alpha modes ignore c
+
+    runs = [(L, m, lr, c) for m in mode_list for L in layers for lr in lr_list for c in c_values(m)]
     group = uuid.uuid4().hex  # shared wandb group so the whole sweep shows up together
-    # One container per (depth, mode, lr), all in parallel.
+    print(f"Launching {len(runs)} runs in wandb group {group}")
+    # One container per (depth, mode, lr, c), all in parallel.
     handles = [train.spawn(L, m, group, epochs=epochs, lr=lr, jacobian_every=jacobian_every,
-                           shatter_every=shatter_every) for L, m, lr in runs]
-    for (L, m, lr), h in zip(runs, handles):
+                           shatter_every=shatter_every, c=1.0 if c is None else c)
+               for L, m, lr, c in runs]
+    for (L, m, lr, c), h in zip(runs, handles):
+        label = f"L={L} mode={m} lr={lr:g}" + (f" c={c:g}" if c is not None else "")
         try:
-            print(f"L={L} mode={m} lr={lr:g}: final test accuracy {h.get():.4f}")
+            print(f"{label}: final test accuracy {h.get():.4f}")
         except Exception as e:
-            print(f"L={L} mode={m} lr={lr:g}: FAILED -> {e!r}")
+            print(f"{label}: FAILED -> {e!r}")

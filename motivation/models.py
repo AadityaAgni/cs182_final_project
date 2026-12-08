@@ -175,6 +175,64 @@ class OrthogonalizedMLP(MLP):
         return self.readout(x)
 
 
+ALPHA_REALIZATIONS = ("analytical", "learned", "learned_sigmoid", "analytical_weak")
+ALPHA_MODES = tuple(f"alpha_{r}" for r in ALPHA_REALIZATIONS)  # mode strings used by main.py / lr_sweep.py
+
+
+class AlphaResidualMLP(MLP):
+    """alpha-mode: h^(l+1) = h^(l) + α^(l) relu(Q^(l) h^(l) + b^(l)) on hidden[1:], with
+    Q^(l) = polar(W^(l)) by Newton–Schulz on the graph (no √2 gain). hidden[0] (in_dim -> width
+    projection) stays a plain relu layer and the readout is unchanged, since neither is square.
+
+    Layer Jacobian I + α D Q has σ ∈ [1 - α, 1 + α] (Q exactly orthogonal; NS_DTYPE=bf16 gives Q
+    to ~1e-2), so ‖dL/dh^(l)‖ / ‖dL/dh^(L)‖ ∈ [∏(1 - α), ∏(1 + α)] while α < 1.
+
+    Realizations (L = num_layers):
+      analytical       α^(l) = c / L, fixed
+      learned          α^(l) trainable directly, one scalar per layer, initialized to c / L; unbounded
+                       (the bound only holds while every α^(l) stays in [0, 1)).
+      learned_sigmoid  α^(l) = sigmoid(θ^(l)), one trainable θ per layer, initialized so α^(l) = c / L;
+                       always in (0, 1), so the bound always holds.
+      analytical_weak  α^(l) = c, fixed
+    """
+
+    def __init__(self, num_layers: int, dataset: str, realization: str = "analytical", c: float = 1.0,
+                 init: str = "kaiming", width: int | None = None):
+        super().__init__(num_layers, dataset, init=init, width=width)
+        if realization not in ALPHA_REALIZATIONS:
+            raise ValueError(f"Unknown realization {realization!r}; choose from {ALPHA_REALIZATIONS}")
+        self.realization, self.c = realization, c
+        alpha0 = c if realization == "analytical_weak" else c / num_layers
+        alpha0 = torch.full((num_layers - 1,), float(alpha0))  # one per residual layer hidden[1:]
+        if realization == "learned_sigmoid":
+            if not 0 < alpha0[0] < 1:
+                raise ValueError(f"learned_sigmoid needs 0 < c/L < 1, got c/L = {alpha0[0].item():g}")
+            self.alpha_logits = nn.Parameter(torch.logit(alpha0))
+        elif realization == "learned":
+            self.alpha_values = nn.Parameter(alpha0)
+        else:
+            self.register_buffer("alpha_values", alpha0)
+
+    @property
+    def alphas(self) -> torch.Tensor:
+        if self.realization == "learned_sigmoid":
+            return torch.sigmoid(self.alpha_logits)
+        return self.alpha_values
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.flatten(1)
+        self.activations = []
+        for i, layer in enumerate(self.hidden):
+            if i == 0:
+                x = self.act(layer(x))
+            else:
+                Q = polar_newton_schulz(layer.weight)
+                x = x + self.alphas[i - 1] * self.act(F.linear(x, Q, layer.bias))
+            if x.requires_grad:
+                self.activations.append(x)  # h^(i)
+        return self.readout(x)
+
+
 def normalize_residuals(num_layers: int, residuals: object) -> list[tuple[int, int]]:
     if type(num_layers) is not int or num_layers < 1:
         raise ValueError("num_layers must be a positive integer")

@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import models
-from models import MLP, OrthogonalizedMLP, ORTHO_MODES
+from models import MLP, OrthogonalizedMLP, AlphaResidualMLP, ORTHO_MODES, ALPHA_MODES
 from monitor import shattered_gradient_stats, fixed_shatter_probe, representation_rank_stats
 
 models.NS_DTYPE = torch.float16  # 2080 Ti: no bf16 tensor cores; fp16 is faster and more precise here
@@ -50,16 +50,22 @@ def true_grad_cos(model, x, y):
     return F.cosine_similarity(g_true, g_used, dim=0).item()
 
 
-def train(mode, lr, L, device, epochs=10, batch_size=128, seed=0):
+def train(mode, lr, L, device, epochs=10, batch_size=128, seed=0, c=1.0):
     torch.manual_seed(seed)
     (xtr, ytr), (xte, yte) = load_cifar(device)
     ortho = list(range(1, L)) if mode != "none" else []
-    model = (MLP(L, "CIFAR10") if mode == "none"
-             else OrthogonalizedMLP(L, "CIFAR10", ortho_layers=ortho, mode=mode)).to(device)
+    if mode == "none":
+        model = MLP(L, "CIFAR10")
+    elif mode in ALPHA_MODES:
+        model = AlphaResidualMLP(L, "CIFAR10", realization=mode.removeprefix("alpha_"), c=c)
+    else:
+        model = OrthogonalizedMLP(L, "CIFAR10", ortho_layers=ortho, mode=mode)
+    model = model.to(device)
     opt = torch.optim.SGD(model.parameters(), lr=lr)
-    log = dict(mode=mode, lr=lr, L=L, epochs=[], cos=[], shatter=[], rank=[], status="running")
+    log = dict(mode=mode, lr=lr, L=L, c=c if mode in ALPHA_MODES else None, epochs=[], cos=[], shatter=[], rank=[], status="running")
     shatter_path, shatter_proj = fixed_shatter_probe(xte[:64].view(-1, 3, 32, 32), yte[:64], num_classes=10)
-    path = os.path.join(OUT, f"L{L}_{mode}_lr{lr:g}.json")
+    tag = f"{mode}_c{c:g}" if mode in ALPHA_MODES else mode
+    path = os.path.join(OUT, f"L{L}_{tag}_lr{lr:g}.json")
     step, t0 = 0, time.time()
     for ep in range(epochs):
         model.train()
@@ -94,7 +100,8 @@ def train(mode, lr, L, device, epochs=10, batch_size=128, seed=0):
                            for i in range(0, len(xte), 1000)) / len(xte)
         log["epochs"].append(dict(epoch=ep + 1, train_loss=tot / max(n, 1), train_acc=correct / max(n, 1),
                                   test_acc=test_acc, grad_ratio_first_last=float(np.median(ratios)),
-                                  minutes=(time.time() - t0) / 60))
+                                  minutes=(time.time() - t0) / 60,
+                                  alphas=model.alphas.tolist() if mode in ALPHA_MODES else None))
         print(json.dumps(log["epochs"][-1]), flush=True)
         if log["status"] == "diverged":
             break
@@ -118,19 +125,22 @@ def summary():
         cos = np.mean([c for _, c in r["cos"]]) if r["cos"] else float("nan")
         sh = r.get("shatter") or []
         sh1 = sh[-1][1].get("shatter/x/lag1", float("nan")) if sh else float("nan")
-        rows.append((r["mode"], r["lr"], r["status"], len(r["epochs"]), e.get("train_loss", float("nan")),
+        tag = r["mode"] + (f"_c{r['c']:g}" if r.get("c") is not None else "")
+        rows.append((tag, r["lr"], r["status"], len(r["epochs"]), e.get("train_loss", float("nan")),
                      e.get("train_acc", float("nan")), e.get("test_acc", float("nan")), best,
                      e.get("grad_ratio_first_last", float("nan")), cos, sh1))
     rows.sort()
-    print(f"{'mode':22s} {'lr':>7s} {'status':9s} {'ep':>2s} {'trainloss':>9s} {'trainacc':>8s} "
+    print(f"{'mode':26s} {'lr':>7s} {'status':9s} {'ep':>2s} {'trainloss':>9s} {'trainacc':>8s} "
           f"{'testacc':>7s} {'best':>6s} {'g1/gL':>8s} {'cos':>6s} {'x_lag1':>6s}")
     for m, lr, s, ep, tl, ta, te, b, gr, c, s1 in rows:
-        print(f"{m:22s} {lr:7g} {s:9s} {ep:2d} {tl:9.4f} {ta:8.4f} {te:7.4f} {b:6.4f} {gr:8.3g} {c:6.3f} {s1:6.3f}")
+        print(f"{m:26s} {lr:7g} {s:9s} {ep:2d} {tl:9.4f} {ta:8.4f} {te:7.4f} {b:6.4f} {gr:8.3g} {c:6.3f} {s1:6.3f}")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["none", *ORTHO_MODES])
+    p.add_argument("--mode", choices=["none", *ORTHO_MODES, *ALPHA_MODES])
+    p.add_argument("--c", type=float, default=1.0,
+                   help="alpha modes: alpha = c/L (analytical; learned init) or c (analytical_weak)")
     p.add_argument("--lr", type=float)
     p.add_argument("--L", type=int, default=32)
     p.add_argument("--epochs", type=int, default=10)
@@ -138,4 +148,4 @@ if __name__ == "__main__":
     p.add_argument("--summary", action="store_true")
     a = p.parse_args()
     os.makedirs(OUT, exist_ok=True)
-    summary() if a.summary else train(a.mode, a.lr, a.L, a.device, a.epochs)
+    summary() if a.summary else train(a.mode, a.lr, a.L, a.device, a.epochs, c=a.c)
