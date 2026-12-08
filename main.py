@@ -22,7 +22,7 @@ CKPT_EVERY = 5  # epochs
 
 app = modal.App("182_final_project")
 image = (
-    modal.Image.debian_slim()
+    modal.Image.debian_slim(python_version="3.13")  # pinned: Modal no longer builds the local 3.10
     .uv_pip_install("torch", "torchvision", "numpy", "tqdm", "wandb")
     .add_local_python_source("models")
 )

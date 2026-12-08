@@ -78,7 +78,11 @@ def download(run, cache: Path) -> Path:
     (d / "config.json").write_text(json.dumps(dict(run.config, name=run.name, run_id=run.id), indent=2))
     keys = ["epoch", "train/loss", "train/acc", "test/loss", "test/acc"]
     rows = [{k.replace("/", "_"): row.get(k) for k in keys} for row in run.scan_history(keys=keys)]
-    (d / "metrics.json").write_text(json.dumps([r for r in rows if r["epoch"] is not None], indent=1))
+    rows = [r for r in rows if r["epoch"] is not None]
+    if not rows:  # wandb can take a few minutes to make a just-finished run's history available
+        print(f"skipping {run.name}: no per-epoch metrics in wandb yet, try again later")
+        return None
+    (d / "metrics.json").write_text(json.dumps(rows, indent=1))
     vol = modal.Volume.from_name(VOLUME)
     files = [e.path for e in vol.listdir(f"{run.id}/jacobians")]
 
@@ -486,7 +490,8 @@ def main():
 
     found = find_runs(a.group, a.seed)
     print(f"group {a.group!r}, seed {a.seed}: {len(found)} runs")
-    runs = {k: load_run(download(r, a.data)) for k, r in sorted(found.items())}
+    dirs = {k: download(r, a.data) for k, r in sorted(found.items())}
+    runs = {k: load_run(d) for k, d in dirs.items() if d is not None}
     methods = [m for m in METHODS if any(k[0] == m for k in runs)]
     depths = sorted({L for _, L in runs})
     for m in methods:

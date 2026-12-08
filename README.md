@@ -14,6 +14,19 @@ main.py                training on Modal (one container per run)
 visualization/visualize.py figures from one run per (method, depth)
 ```
 
+## Setup
+
+```bash
+uv sync                                  # local env: modal, wandb, torch, matplotlib
+uv run modal setup                       # Modal account token
+uv run modal secret create wandb-secret WANDB_API_KEY=<your key>
+uv run wandb login                       # only needed for visualization/visualize.py
+```
+
+Training runs entirely on Modal; CIFAR-10 is downloaded into the `cs182-cifar10` volume on first use. To log to your
+own wandb account, change the project in `main.py` (`wandb.init(project=...)`) and `PROJECT` in
+`visualization/visualize.py` (`<entity>/<project>`).
+
 ## Methods
 
 Every model has `L` hidden layers: an input projection `h⁽⁰⁾ = relu(W₀x + b₀)`, then `L−1` hidden→hidden layers,
