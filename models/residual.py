@@ -5,17 +5,13 @@ from models.model import MLP
 
 
 class Residual(MLP):
-    """Residual MLP with a skip around every hidden->hidden layer after the first, added before the ReLU:
+    """Residual MLP with skips added after ReLU starting at hidden layer index 2:
 
-        a^(i) = W_i h^(i-1) + b_i + h^(i-1)     i >= 2      (a^(i) = W_i h^(i-1) + b_i for i < 2)
-        h^(i) = relu(a^(i))
+        h^(i) = relu(W_i h^(i-1) + b_i) + h^(i-1)    i >= 2
 
-    This is the old residual_main.py run with residual_sweep.json (skips [i, i+1] for i = 1 .. L-2) and
-    scale_residual_init: the weights and biases of every layer that receives a skip are scaled by 1/√L at init.
-    The recorded activations (gradient norms, Jacobians) are the pre-activations a^(i), as in the old code.
+    The first two layers are plain ReLU layers. The weights and biases of layers that receive a skip
+    are scaled by 1/√L at initialization. Diagnostics record the block output so Jacobians include the skip.
     """
-
-    post_act = staticmethod(F.relu)
 
     def __init__(self, num_layers: int, width: int = 512):
         super().__init__(num_layers, width)
@@ -25,9 +21,16 @@ class Residual(MLP):
                 layer.bias.mul_(num_layers ** -0.5)
 
     def block(self, i, layer, x):
-        a = layer(x) + x if i >= 2 else layer(x)
-        self.record(a)
-        return F.relu(a)
+        h = F.relu(layer(x))
+        if i >= 2:
+            h = h + x
+        self.record(h)
+        return h
+
+    def jacobian_singular_values(self, matrix: torch.Tensor) -> torch.Tensor:
+        # Identity skips produce clusters of singular values near 1, which can stall
+        # the CUDA Jacobi solver. Use CPU LAPACK for the same diagnostic spectrum.
+        return torch.linalg.svdvals(matrix.cpu())
 
     @staticmethod
     def residual_edges(num_layers: int) -> list[list[int]]:

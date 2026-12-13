@@ -73,7 +73,8 @@ def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 1
     if method == "backward":
         config.update(ns_dtype=str(models.backward.NS_DTYPE))
     if method == "residual":
-        config.update(residuals=Residual.residual_edges(L), scale_residual_init=True)
+        config.update(residuals=Residual.residual_edges(L), scale_residual_init=True,
+                      residual_addition="post_relu", activation_recording="block_output")
     model = METHODS[method](L, hidden).to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=lr)
     loss_fn = nn.CrossEntropyLoss()
