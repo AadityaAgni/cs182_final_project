@@ -2,7 +2,8 @@
 
     modal run --detach main.py --methods baseline,forward --num-layers 4,8 --lrs 1e-2 --seeds 0,1,2 --group final
 
-Methods: baseline, forward, forward_rescaled, backward, residual, alpha, alpha_learned (see models/).
+Methods: baseline, forward, forward_rescaled, backward, residual, alpha_analytical, alpha_analytical_weak,
+alpha_learned, alpha_learned_sigmoid (see models/).
 Every run logs to wandb (project 182_final_project, the given group) and writes to the 182-checkpoints volume
 under <run id>/:
     config.json                every hyperparameter of the run (also the wandb config)
@@ -39,7 +40,7 @@ data_volume = modal.Volume.from_name("cs182-cifar10", create_if_missing=True)
     volumes={CKPT_DIR: volume, "/data": data_volume},
 )
 def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 128, lr: float = 1e-3,
-          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50, seed: int = 0, alpha_c: float = 1.0):
+          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50, seed: int = 0, c: float = 1.0):
     import json
     import os
 
@@ -65,20 +66,21 @@ def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 1
                               generator=torch.Generator().manual_seed(seed))
     test_loader = DataLoader(test_ds, batch_size=512, shuffle=False, num_workers=4, pin_memory=True)
 
-    is_alpha = method.startswith("alpha")
-    name = f"mlp_L{L}_{method}" + (f"_c{alpha_c:g}" if is_alpha else "") + f"_lr{lr:g}_s{seed}"
+    is_alpha = method.startswith("alpha_")
+    name = f"mlp_L{L}_{method}" + (f"_c{c:g}" if is_alpha else "") + f"_lr{lr:g}_s{seed}"
     config = dict(num_layers=L, method=method, epochs=epochs, batch_size=batch_size, lr=lr, hidden=hidden,
                   optimizer="SGD", dataset="CIFAR10", seed=seed, jacobian_sample=0, jacobian_chunk_size=128,
                   jacobian_every=jacobian_every, shatter_every=shatter_every, shatter_points=128)
-    if method in ("forward", "forward_rescaled", "backward", "alpha", "alpha_learned"):
+    if method in ("forward", "forward_rescaled", "backward") or is_alpha:
         config.update(ortho_layers=list(range(1, L)))  # every hidden->hidden layer; not the input projection
     if method == "backward":
         config.update(ns_dtype=str(models.backward.NS_DTYPE))
     if method == "residual":
-        config.update(residuals=Residual.residual_edges(L), scale_residual_init=True)
+        config.update(residuals=Residual.residual_edges(L), scale_residual_init=True,
+                      residual_addition="post_relu", activation_recording="block_output")
     if is_alpha:
-        config.update(alpha_c=alpha_c, alpha_init=alpha_c / L)
-    model = METHODS[method](L, hidden, **({"c": alpha_c} if is_alpha else {})).to(device)
+        config.update(c=c)
+    model = METHODS[method](L, hidden, **({"c": c} if is_alpha else {})).to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=lr)
     loss_fn = nn.CrossEntropyLoss()
     probe_x = torch.stack([test_ds[i][0] for i in range(256)]).to(device)  # fixed probe batch
@@ -109,6 +111,7 @@ def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 1
                 step_log = {"train/loss_step": loss.item()}
                 grad_norms = torch.stack([h.grad.norm() for h in model.activations]).tolist()
                 step_log.update({f"grad_norm/h{l}": g for l, g in enumerate(grad_norms)})
+                step_log.update(model.step_stats())  # alpha methods: α per residual layer
                 if measure:
                     path = f"{run_dir}/jacobians/step_{step:06d}.npz"
                     model.save_jacobians(path)
@@ -127,7 +130,7 @@ def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 1
 
             test_loss, test_acc = evaluate(model, test_loader, device)
             run.log({"epoch": epoch + 1, "train/loss": total_loss / n, "train/acc": correct / n,
-                     "test/loss": test_loss, "test/acc": test_acc, **model.epoch_stats()})
+                     "test/loss": test_loss, "test/acc": test_acc})
             print(f"[{name}] epoch {epoch + 1}/{epochs} | train loss {total_loss / n:.4f} "
                   f"| train acc {correct / n:.4f} | test loss {test_loss:.4f} | test acc {test_acc:.4f}")
 
@@ -163,17 +166,18 @@ def evaluate(model, loader, device):
 @app.local_entrypoint()
 def main(methods: str = "baseline,forward,backward", num_layers: str = "4,8,16,32,64", lrs: str = "1e-3",
          seeds: str = "0", epochs: int = 20, group: str = "", gpu: str = "", jacobian_every: int = 50,
-         shatter_every: int = 50, alpha_c: float = 1.0):
+         shatter_every: int = 50, cs: str = "0.01,0.05,0.1,0.2", c_learned: float = 1.0):
     """Every (method, depth, lr, seed) combination runs in its own container, all in parallel.
 
-    --methods baseline,forward      any of baseline, forward, forward_rescaled, backward, residual, alpha,
-                                    alpha_learned
+    --methods baseline,forward      any of baseline, forward, forward_rescaled, backward, residual,
+                                    alpha_analytical, alpha_analytical_weak, alpha_learned, alpha_learned_sigmoid
     --num-layers 4,8                depths
     --lrs 1e-3,3e-3                 learning rates (every one is run at every method and depth)
     --seeds 0,1,2                   repeat every run with each seed
     --group NAME                    wandb group (default: random)
     --gpu L4                        override the default GPU (T4)
-    --alpha-c 1.0                   alpha methods: α = c / L (the initial value for alpha_learned)
+    --cs 0.01,0.05,0.1,0.2          c values swept for alpha_analytical (α = c/L) and alpha_analytical_weak (α = c)
+    --c-learned 1.0                 c for alpha_learned / alpha_learned_sigmoid (α initialized to c/L)
     """
     import uuid
 
@@ -181,15 +185,21 @@ def main(methods: str = "baseline,forward,backward", num_layers: str = "4,8,16,3
     bad = [m for m in method_list if m not in METHODS]
     if bad:
         raise ValueError(f"Unknown methods {bad}; choose from {list(METHODS)}")
-    runs = [(int(L), m, float(lr), int(s)) for m in method_list for L in num_layers.split(",")
-            for lr in lrs.split(",") for s in seeds.split(",")]
+    def c_values(m):
+        if m in ("alpha_analytical", "alpha_analytical_weak"):
+            return [float(c) for c in cs.split(",")]
+        return [c_learned] if m.startswith("alpha_") else [1.0]  # non-alpha methods ignore c
+
+    runs = [(int(L), m, float(lr), int(s), c) for m in method_list for L in num_layers.split(",")
+            for lr in lrs.split(",") for s in seeds.split(",") for c in c_values(m)]
     group = group or uuid.uuid4().hex  # shared wandb group so the whole sweep shows up together
     print(f"Launching {len(runs)} runs in wandb group {group}")
     fn = train.with_options(gpu=gpu) if gpu else train
     handles = [fn.spawn(L, m, group, epochs=epochs, lr=lr, jacobian_every=jacobian_every,
-                        shatter_every=shatter_every, seed=s, alpha_c=alpha_c) for L, m, lr, s in runs]
-    for (L, m, lr, s), h in zip(runs, handles):
+                        shatter_every=shatter_every, seed=s, c=c) for L, m, lr, s, c in runs]
+    for (L, m, lr, s, c), h in zip(runs, handles):
+        label = f"L={L} method={m} lr={lr:g} seed={s}" + (f" c={c:g}" if m.startswith("alpha_") else "")
         try:
-            print(f"L={L} method={m} lr={lr:g} seed={s}: final test accuracy {h.get():.4f}")
+            print(f"{label}: final test accuracy {h.get():.4f}")
         except Exception as e:
-            print(f"L={L} method={m} lr={lr:g} seed={s}: FAILED -> {e!r}")
+            print(f"{label}: FAILED -> {e!r}")

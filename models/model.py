@@ -4,8 +4,7 @@
     h^(i) = block(i, W_i, h^(i-1))              i = 1 .. L-1, defined by each method (plain ReLU layer here)
     logits = W_out h^(L-1) + b_out
 
-Each block calls `self.record(t)` on the tensor whose gradient and Jacobians are logged: the post-activation
-h^(i) for the plain / orthogonalized MLPs, the pre-activation a^(i) for the residual MLP (as in the old code).
+Each block calls `self.record(t)` on the hidden output h^(i) whose gradient and Jacobians are logged.
 """
 from pathlib import Path
 
@@ -20,7 +19,7 @@ IN_DIM, NUM_CLASSES = 3 * 32 * 32, 10  # CIFAR-10, flattened
 class MLP(nn.Module):
     """Plain ReLU MLP (the baseline): h^(i) = relu(W_i h^(i-1) + b_i)."""
 
-    post_act = None  # maps recorded activations to post-activations for rank_stats (residual: relu)
+    post_act = None  # optional mapping from recorded tensors to representations for rank_stats
 
     def __init__(self, num_layers: int, width: int = 512):
         super().__init__()
@@ -45,8 +44,8 @@ class MLP(nn.Module):
         if t.requires_grad:
             self.activations.append(t)
 
-    def epoch_stats(self) -> dict:
-        """Extra per-epoch wandb metrics (e.g. learned parameters); none for most methods."""
+    def step_stats(self) -> dict:
+        """Extra per-step wandb metrics (the alpha methods' α); none for most methods."""
         return {}
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -58,6 +57,9 @@ class MLP(nn.Module):
 
     # ------------------------------------------------------------------------- diagnostics
 
+    def jacobian_singular_values(self, matrix: torch.Tensor) -> torch.Tensor:
+        return torch.linalg.svdvals(matrix)
+
     def save_jacobians(self, path) -> Path:
         """Write the singular values of every inter-layer Jacobian (first example of the batch) and the batch
         gradient norm at every recorded activation to `path` (.npz). Call after loss.backward(retain_graph=True)
@@ -68,7 +70,7 @@ class MLP(nn.Module):
         acts = self.activations
         # gradient norms first: the batched autograd.grad calls below overwrite the retained .grad
         grad_norms = {f"grad_norms_{i}_{i + 1}": np.array(a.grad.norm().detach().cpu()) for i, a in enumerate(acts)}
-        arrays = {f"layer_{i}_to_{i + 1}": torch.linalg.svdvals(jacobian(a_in, a_out)).cpu().numpy()
+        arrays = {f"layer_{i}_to_{i + 1}": self.jacobian_singular_values(jacobian(a_in, a_out)).cpu().numpy()
                   for i, (a_in, a_out) in enumerate(zip(acts[:-1], acts[1:]))}
         arrays.update(grad_norms)
         path = Path(path)

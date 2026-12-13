@@ -9,8 +9,8 @@ models/
   forward.py           forward mode:      h = relu(√2·polar(W) h + b)
   forward_rescaled.py  forward mode + backward-only per-sample gradient-norm rescale
   backward.py          backward mode:     plain forward pass; backward through polar(D W) (Newton–Schulz)
-  residual.py          residual:          a = W h + b + h (skip into every hidden layer from the 3rd), 1/√L init
-  alpha.py             Alpha-IJO:         h = h + α·relu(polar(W) h + b), α = c/L fixed or learned
+  residual.py          residual:          h = relu(W h + b) + h (skip into every hidden layer from the 3rd), 1/√L init
+  alpha.py             Alpha-IJO:         h = h + α·relu(Q h + b), Q = Newton–Schulz polar(W); four ways to set α
 main.py                training on Modal (one container per run)
 visualization/visualize.py figures from one run per (method, depth)
 ```
@@ -40,9 +40,13 @@ then a linear readout. Weights are Kaiming-normal, biases zero. The methods diff
 | `forward` | `h⁽ⁱ⁾ = relu(√2·polar(Wᵢ) h⁽ⁱ⁻¹⁾ + bᵢ)`, polar via SVD, gradients flow through it into `Wᵢ` |
 | `forward_rescaled` | `forward`, plus in backward `‖∂L/∂h⁽ⁱ⁻¹⁾‖ := ‖∂L/∂h⁽ⁱ⁾‖` per sample |
 | `backward` | baseline forward pass; in backward, `∂L/∂h⁽ⁱ⁻¹⁾ = Qᵀ ∂L/∂h⁽ⁱ⁾` with `Q = polar(D Wᵢ)` (15 Newton–Schulz steps) rescaled to `‖∂L/∂h⁽ⁱ⁾‖`; weight gradients are the true ones |
-| `residual` | `h⁽ⁱ⁾ = relu(Wᵢ h⁽ⁱ⁻¹⁾ + bᵢ + h⁽ⁱ⁻¹⁾)` for `i ≥ 2`; those layers' weights scaled by `1/√L` at init |
-| `alpha` | `h⁽ⁱ⁾ = h⁽ⁱ⁻¹⁾ + αᵢ·relu(polar(Wᵢ) h⁽ⁱ⁻¹⁾ + bᵢ)` with `αᵢ = c/L` fixed: every singular value of the Jacobian `I + αᵢ Dᵢ Qᵢ` lies in `[1 − αᵢ, 1 + αᵢ]`, so gradient norms change by at most `e^{±c}` over the whole network |
-| `alpha_learned` | `alpha` with a trainable `αᵢ` per layer, initialized at `c/L` (logged as `alpha/h{i}` every epoch) |
+| `residual` | `h⁽ⁱ⁾ = relu(Wᵢ h⁽ⁱ⁻¹⁾ + bᵢ) + h⁽ⁱ⁻¹⁾` for `i ≥ 2`; those layers' weights and biases scaled by `1/√L` at init |
+| `alpha_analytical` | `h⁽ⁱ⁾ = h⁽ⁱ⁻¹⁾ + αᵢ·relu(Qᵢ h⁽ⁱ⁻¹⁾ + bᵢ)`, `Qᵢ` = Newton–Schulz polar factor of `Wᵢ` (no √2), `αᵢ = c/L` fixed. The Jacobian `I + αᵢ Dᵢ Qᵢ` has every singular value in `[1 − αᵢ, 1 + αᵢ]` |
+| `alpha_analytical_weak` | same, `αᵢ = c` fixed |
+| `alpha_learned` | same, `αᵢ` trainable, initialized at `c/L`, unbounded (the bound holds only while `αᵢ ∈ [0, 1)`) |
+| `alpha_learned_sigmoid` | same, `αᵢ = sigmoid(θᵢ)` with `θᵢ` trainable, initialized so `αᵢ = c/L`; always in `(0, 1)` |
+
+The alpha methods log `alpha/l{i}` every step.
 
 ## Training
 
@@ -59,4 +63,5 @@ modal run --detach main.py --methods baseline,forward --num-layers 4,8,16,32,64 
 | `--epochs` | `20` | |
 | `--group` | random | wandb group |
 | `--gpu` | `T4` | e.g. `L4` for backward mode at depth ≥ 32 (20 epochs may not fit the 24 h timeout on a T4) |
-| `--alpha-c` | `1.0` | `alpha` / `alpha_learned`: `α = c/L` (initial value when learned) |
+| `--cs` | `0.01,0.05,0.1,0.2` | `c` values swept for `alpha_analytical` (`α = c/L`) and `alpha_analytical_weak` (`α = c`) |
+| `--c-learned` | `1.0` | `c` for `alpha_learned` / `alpha_learned_sigmoid` (`α` initialized to `c/L`) |
