@@ -1,6 +1,6 @@
 # Inter-layer Jacobian orthogonalization in deep MLPs
 
-CIFAR-10 MLPs (width 512, ReLU) trained with plain SGD on Modal, comparing ways of keeping the inter-layer
+CIFAR-10 MLPs (512 hidden layer width, ReLU) trained with plain SGD on Modal, comparing ways of keeping the inter-layer
 Jacobians well conditioned with depth.
 
 ```
