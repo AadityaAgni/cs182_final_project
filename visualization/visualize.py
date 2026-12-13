@@ -35,12 +35,14 @@ VOLUME = "182-checkpoints"
 STEPS_PER_EPOCH = 391  # ceil(50000 / 128)
 ZERO_TOL = 1e-5  # σ < ZERO_TOL·σ_max counts as zero (dead ReLU directions; float noise in the SVD of Q)
 
-METHODS = ["baseline", "forward", "forward_rescaled", "backward", "residual"]
+METHODS = ["baseline", "forward", "forward_rescaled", "backward", "residual", "alpha", "alpha_learned"]
 LABEL = {"baseline": "baseline", "forward": "forward mode", "forward_rescaled": "forward mode, rescaled",
-         "backward": "backward mode", "residual": "residual"}
+         "backward": "backward mode", "residual": "residual", "alpha": "alpha (α = c/L)",
+         "alpha_learned": "alpha, learned α"}
 COLOR = {"baseline": "#2a78d6", "forward": "#eb6834", "forward_rescaled": "#1baf7a", "backward": "#eda100",
-         "residual": "#e87ba4"}
-LS = {"baseline": "-", "forward": "--", "forward_rescaled": ":", "backward": "-", "residual": "-"}
+         "residual": "#e87ba4", "alpha": "#008300", "alpha_learned": "#6250d6"}
+LS = {"baseline": "-", "forward": "--", "forward_rescaled": ":", "backward": "-", "residual": "-", "alpha": "-",
+      "alpha_learned": "--"}
 STYLE = {"font.size": 10, "axes.titlesize": 11, "axes.titleweight": "semibold", "axes.labelsize": 10,
          "axes.spines.top": False, "axes.spines.right": False}
 K_FMT = FuncFormatter(lambda x, _: f"{x / 1000:g}k" if x else "0")

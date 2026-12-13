@@ -10,6 +10,7 @@ models/
   forward_rescaled.py  forward mode + backward-only per-sample gradient-norm rescale
   backward.py          backward mode:     plain forward pass; backward through polar(D W) (Newton–Schulz)
   residual.py          residual:          a = W h + b + h (skip into every hidden layer from the 3rd), 1/√L init
+  alpha.py             Alpha-IJO:         h = h + α·relu(polar(W) h + b), α = c/L fixed or learned
 main.py                training on Modal (one container per run)
 visualization/visualize.py figures from one run per (method, depth)
 ```
@@ -40,6 +41,8 @@ then a linear readout. Weights are Kaiming-normal, biases zero. The methods diff
 | `forward_rescaled` | `forward`, plus in backward `‖∂L/∂h⁽ⁱ⁻¹⁾‖ := ‖∂L/∂h⁽ⁱ⁾‖` per sample |
 | `backward` | baseline forward pass; in backward, `∂L/∂h⁽ⁱ⁻¹⁾ = Qᵀ ∂L/∂h⁽ⁱ⁾` with `Q = polar(D Wᵢ)` (15 Newton–Schulz steps) rescaled to `‖∂L/∂h⁽ⁱ⁾‖`; weight gradients are the true ones |
 | `residual` | `h⁽ⁱ⁾ = relu(Wᵢ h⁽ⁱ⁻¹⁾ + bᵢ + h⁽ⁱ⁻¹⁾)` for `i ≥ 2`; those layers' weights scaled by `1/√L` at init |
+| `alpha` | `h⁽ⁱ⁾ = h⁽ⁱ⁻¹⁾ + αᵢ·relu(polar(Wᵢ) h⁽ⁱ⁻¹⁾ + bᵢ)` with `αᵢ = c/L` fixed: every singular value of the Jacobian `I + αᵢ Dᵢ Qᵢ` lies in `[1 − αᵢ, 1 + αᵢ]`, so gradient norms change by at most `e^{±c}` over the whole network |
+| `alpha_learned` | `alpha` with a trainable `αᵢ` per layer, initialized at `c/L` (logged as `alpha/h{i}` every epoch) |
 
 ## Training
 
@@ -49,10 +52,11 @@ modal run --detach main.py --methods baseline,forward --num-layers 4,8,16,32,64 
 
 | flag | default | |
 |---|---|---|
-| `--methods` | `baseline,forward,backward` | any of the five methods above |
+| `--methods` | `baseline,forward,backward` | any of the methods above |
 | `--num-layers` | `4,8,16,32,64` | depths |
 | `--lrs` | `1e-3` | every learning rate is run at every method and depth |
 | `--seeds` | `0` | one run per seed (model init and data order) |
 | `--epochs` | `20` | |
 | `--group` | random | wandb group |
 | `--gpu` | `T4` | e.g. `L4` for backward mode at depth ≥ 32 (20 epochs may not fit the 24 h timeout on a T4) |
+| `--alpha-c` | `1.0` | `alpha` / `alpha_learned`: `α = c/L` (initial value when learned) |

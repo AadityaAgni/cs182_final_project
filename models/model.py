@@ -45,6 +45,10 @@ class MLP(nn.Module):
         if t.requires_grad:
             self.activations.append(t)
 
+    def epoch_stats(self) -> dict:
+        """Extra per-epoch wandb metrics (e.g. learned parameters); none for most methods."""
+        return {}
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x.flatten(1)
         self.activations = []

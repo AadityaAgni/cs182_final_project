@@ -2,8 +2,9 @@
 
     modal run --detach main.py --methods baseline,forward --num-layers 4,8 --lrs 1e-2 --seeds 0,1,2 --group final
 
-Methods: baseline, forward, forward_rescaled, backward, residual (see models/). Every run logs to wandb
-(project 182_final_project, the given group) and writes to the 182-checkpoints volume under <run id>/:
+Methods: baseline, forward, forward_rescaled, backward, residual, alpha, alpha_learned (see models/).
+Every run logs to wandb (project 182_final_project, the given group) and writes to the 182-checkpoints volume
+under <run id>/:
     config.json                every hyperparameter of the run (also the wandb config)
     jacobians/step_XXXXXX.npz  every `jacobian_every` steps: singular values of each inter-layer Jacobian
                                (first example of the batch) and the batch gradient norm at each layer
@@ -38,7 +39,7 @@ data_volume = modal.Volume.from_name("cs182-cifar10", create_if_missing=True)
     volumes={CKPT_DIR: volume, "/data": data_volume},
 )
 def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 128, lr: float = 1e-3,
-          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50, seed: int = 0):
+          hidden: int = 512, jacobian_every: int = 50, shatter_every: int = 50, seed: int = 0, alpha_c: float = 1.0):
     import json
     import os
 
@@ -64,17 +65,20 @@ def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 1
                               generator=torch.Generator().manual_seed(seed))
     test_loader = DataLoader(test_ds, batch_size=512, shuffle=False, num_workers=4, pin_memory=True)
 
-    name = f"mlp_L{L}_{method}_lr{lr:g}_s{seed}"
+    is_alpha = method.startswith("alpha")
+    name = f"mlp_L{L}_{method}" + (f"_c{alpha_c:g}" if is_alpha else "") + f"_lr{lr:g}_s{seed}"
     config = dict(num_layers=L, method=method, epochs=epochs, batch_size=batch_size, lr=lr, hidden=hidden,
                   optimizer="SGD", dataset="CIFAR10", seed=seed, jacobian_sample=0, jacobian_chunk_size=128,
                   jacobian_every=jacobian_every, shatter_every=shatter_every, shatter_points=128)
-    if method in ("forward", "forward_rescaled", "backward"):
+    if method in ("forward", "forward_rescaled", "backward", "alpha", "alpha_learned"):
         config.update(ortho_layers=list(range(1, L)))  # every hidden->hidden layer; not the input projection
     if method == "backward":
         config.update(ns_dtype=str(models.backward.NS_DTYPE))
     if method == "residual":
         config.update(residuals=Residual.residual_edges(L), scale_residual_init=True)
-    model = METHODS[method](L, hidden).to(device)
+    if is_alpha:
+        config.update(alpha_c=alpha_c, alpha_init=alpha_c / L)
+    model = METHODS[method](L, hidden, **({"c": alpha_c} if is_alpha else {})).to(device)
     optimizer = torch.optim.SGD(model.parameters(), lr=lr)
     loss_fn = nn.CrossEntropyLoss()
     probe_x = torch.stack([test_ds[i][0] for i in range(256)]).to(device)  # fixed probe batch
@@ -123,7 +127,7 @@ def train(L: int, method: str, group: str, epochs: int = 20, batch_size: int = 1
 
             test_loss, test_acc = evaluate(model, test_loader, device)
             run.log({"epoch": epoch + 1, "train/loss": total_loss / n, "train/acc": correct / n,
-                     "test/loss": test_loss, "test/acc": test_acc})
+                     "test/loss": test_loss, "test/acc": test_acc, **model.epoch_stats()})
             print(f"[{name}] epoch {epoch + 1}/{epochs} | train loss {total_loss / n:.4f} "
                   f"| train acc {correct / n:.4f} | test loss {test_loss:.4f} | test acc {test_acc:.4f}")
 
@@ -159,15 +163,17 @@ def evaluate(model, loader, device):
 @app.local_entrypoint()
 def main(methods: str = "baseline,forward,backward", num_layers: str = "4,8,16,32,64", lrs: str = "1e-3",
          seeds: str = "0", epochs: int = 20, group: str = "", gpu: str = "", jacobian_every: int = 50,
-         shatter_every: int = 50):
+         shatter_every: int = 50, alpha_c: float = 1.0):
     """Every (method, depth, lr, seed) combination runs in its own container, all in parallel.
 
-    --methods baseline,forward      any of baseline, forward, forward_rescaled, backward, residual
+    --methods baseline,forward      any of baseline, forward, forward_rescaled, backward, residual, alpha,
+                                    alpha_learned
     --num-layers 4,8                depths
     --lrs 1e-3,3e-3                 learning rates (every one is run at every method and depth)
     --seeds 0,1,2                   repeat every run with each seed
     --group NAME                    wandb group (default: random)
     --gpu L4                        override the default GPU (T4)
+    --alpha-c 1.0                   alpha methods: α = c / L (the initial value for alpha_learned)
     """
     import uuid
 
@@ -181,7 +187,7 @@ def main(methods: str = "baseline,forward,backward", num_layers: str = "4,8,16,3
     print(f"Launching {len(runs)} runs in wandb group {group}")
     fn = train.with_options(gpu=gpu) if gpu else train
     handles = [fn.spawn(L, m, group, epochs=epochs, lr=lr, jacobian_every=jacobian_every,
-                        shatter_every=shatter_every, seed=s) for L, m, lr, s in runs]
+                        shatter_every=shatter_every, seed=s, alpha_c=alpha_c) for L, m, lr, s in runs]
     for (L, m, lr, s), h in zip(runs, handles):
         try:
             print(f"L={L} method={m} lr={lr:g} seed={s}: final test accuracy {h.get():.4f}")
